@@ -1,0 +1,18 @@
+# SAP extracts and outputs stay out of Git (sensitive data)
+*.txt
+*.tsv
+*.csv
+*.xlsx
+*.xls
+*.zip
+VendorData/
+.case_cache/
+# Python
+__pycache__/
+*.pyc
+# superseded script versions (kept on disk, not in Git)
+vendor_liveness_check.py
+vendor_check_v[0-9].py
+vendor_check_v1[0-9].py
+vendor_check_v20.py
+.DS_Store
