@@ -23,7 +23,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-MARK = re.compile(r"^[#\s]*(?:COL\w\w)?[#\s]*(?:COL\w\w)?")      # raw-view markers ##, ###COL1H, #COL0N ...
+MARK = re.compile(r"^[#\s|\t]*(?:COL\w\w)?[#\s|\t]*(?:COL\w\w)?[#\s|\t]*")   # ##, ###COL1H, |, tabs ...
 HDR = re.compile(r"^1(XK0\d|FK0\d)(.*)$")
 DATA = re.compile(r"^2(B[A-Z0-9]{3,5})\b")
 SESS = re.compile(r"^0([A-Z0-9/_]+)")
@@ -31,7 +31,9 @@ SESS = re.compile(r"^0([A-Z0-9/_]+)")
 
 def read(path):
     raw = Path(path).read_bytes()
-    for enc in ("utf-8-sig", "utf-16", "cp1252"):
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or raw[:400].count(b"\x00") > 20:
+        return raw.decode("utf-16", errors="replace")            # SAP GUI "Unicode" save
+    for enc in ("utf-8-sig", "cp1252"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
@@ -111,8 +113,29 @@ def report(path, find=None):
     return {t["vendor"]: t["n"] for t in trans}
 
 
+def shape(path, n=60):
+    """Masked view of the first lines: letters -> a/A, digits -> 9; record markers kept. No data shown."""
+    txt = read(path)
+    print(f"\n=== shape of {Path(path).name}: {len(txt.splitlines())} lines")
+    for ln in txt.splitlines()[:n]:
+        keep = re.sub(r"(XK0\d|BLF[A-Z0-9]{1,3}|COL\w\w|A/P_ACC)", lambda m: "\x01" + m.group(0) + "\x02", ln)
+        out, inside = [], False
+        for ch in keep:
+            if ch == "\x01":
+                inside = True; continue
+            if ch == "\x02":
+                inside = False; continue
+            out.append(ch if inside or not ch.isalnum() else ("9" if ch.isdigit() else ("A" if ch.isupper() else "a")))
+        print("   " + "".join(out)[:110].replace("\t", "<TAB>"))
+
+
 def main():
     args = sys.argv[1:]
+    if "--shape" in args:
+        args.remove("--shape")
+        for p in args:
+            shape(Path(p).expanduser())
+        return
     find = None
     if "--find" in args:
         i = args.index("--find")
