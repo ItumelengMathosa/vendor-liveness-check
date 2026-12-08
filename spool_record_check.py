@@ -118,7 +118,7 @@ def shape(path, n=60):
     txt = read(path)
     print(f"\n=== shape of {Path(path).name}: {len(txt.splitlines())} lines")
     for ln in txt.splitlines()[:n]:
-        keep = re.sub(r"(XK0\d|BLF[A-Z0-9]{1,3}|COL\w\w|A/P_ACC)", lambda m: "\x01" + m.group(0) + "\x02", ln)
+        keep = re.sub(r"([012]?XK0\d|[012]?BLF[A-Z0-9]{1,3}|COL\w\w|[012]?A/P_ACC)", lambda m: "\x01" + m.group(0) + "\x02", ln)
         out, inside = [], False
         for ch in keep:
             if ch == "\x01":
