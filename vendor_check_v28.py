@@ -24,8 +24,8 @@ The file name decides what a file is (the name only has to CONTAIN the key):
   "errors only" mode: it explains the existing errors but cannot list at-risk employees.
   An LFB1 file without 'e1p' in its name (e.g. H1P_LFB1) is ignored with a warning.
 
-Run:   python3 vendor_check_v27.py  "<folder with the extracts>"
-Out:   Vendor_Liveness_Check_<date>_v27.xlsx in the same folder.
+Run:   python3 vendor_check_v28.py  "<folder with the extracts>"
+Out:   Vendor_Liveness_Check_<date>_v28.xlsx in the same folder.
 Needs: Python 3 with pandas and openpyxl  (pip install pandas openpyxl)
 
 v20 (28 Nov 2026): same results as v19 (checked cell by cell), about 4x faster on large extracts:
@@ -62,7 +62,8 @@ v24 (8 Dec 2026):
     per missing vendor, with Issue group / Specific issue); hidden 'Error Mapping', 'Notes & Method', 'chart_data'.
     Dashboard counts are formulas on the detail tab, so re-classifying a row there updates the Dashboard.
   - read_table checks empty / repeated-heading rows column by column (v23 needed > 2 GB for a 186k x 78 LFB1)
-v28 (9 Dec 2026): SLB8 is a COMPANY CODE (PA0001-BUKRS), not a cost centre; KOSTL no longer needed.
+v28 (9 Dec 2026): new sheet 'Categories explained' (every status / cause: meaning, how the script decided it
+     from which extract, what to do). SLB8 is a COMPANY CODE (PA0001-BUKRS), not a cost centre; KOSTL no longer needed.
 v23 (7 Dec 2026): employees in cost centre SLB8 or employee group 9 (H1P PA0001 record valid today) are
      left out of every check; the H1P PA0001 extract must include KOSTL and PERSG. Counted on the Summary.
 v22 (4 Dec 2026), from the team's SM35 findings ('Vendor Creation Status' / 'Reason For Failure'):
@@ -558,7 +559,7 @@ CAUSE_RULES = {
 }
 CAUSE_OTHER = ("Not classified", "No cause found", "To be confirmed")
 DETAIL = "Missing Vendors Detail"
-DASH_SHEETS = ("Dashboard", "chart_data", "Notes & Method")       # left out of the general sheet formatting
+DASH_SHEETS = ("Dashboard", "chart_data", "Notes & Method", "Categories explained")       # left out of the general sheet formatting
 
 
 def creation_status(s):
@@ -584,6 +585,130 @@ def classify(status, cause, reason):
         return (reason,) + hit
     m = re.match(r"^(\d+[a-z]?)\s", cause)
     return (cause or "(no cause)",) + (CAUSE_RULES.get(m.group(1), CAUSE_OTHER) if m else CAUSE_OTHER)
+
+
+
+# v28: one place that explains every category in the workbook
+CATEGORIES = [
+    # (category, where you see it, what it means, how the script decided it (extract + rule), what to do)
+    ("SECTION", "Requirement group (sheet 'Active in scope', Dashboard)"),
+    ("Main – other EE groups", "Requirement group",
+     "The employees the question is about: every active employee in a live ITT company code except the groups below.",
+     "H1P PA0001 record valid today (BEGDA ≤ today ≤ ENDDA): employee group PERSG not 1, 2 or 9, company code not SLB8, "
+     "not an IS PERNR.", "Count and follow up the ones whose Vendor status is not OK."),
+    ("Known – EE group 1 / 2", "Requirement group",
+     "International Mobile (1) and Intl Commuter (2). People Connect does not force an address for them (rule M0240), "
+     "so missing vendors are expected and handled separately.", "H1P PA0001-PERSG = 1 or 2.", "Shown for reference only."),
+    ("Excluded – EE group 9 / company code SLB8", "Requirement group",
+     "Employees who don't need an employee vendor (External/Contract, or company code SLB8).",
+     "H1P PA0001-PERSG = 9, or H1P PA0001-BUKRS = SLB8 (record valid today).", "None – left out of all stats."),
+    ("Skipped – IS PERNR", "Requirement group",
+     "International-staff PERNR (company codes BMHR/BM51). The person's local PERNR carries the vendor.",
+     "H1P PA0001-BUKRS is an IS company code.", "None – see 'IS PERNRs (skipped)'."),
+
+    ("SECTION", "Vendor status (sheet 'Active in scope')"),
+    ("OK", "Vendor status",
+     "An employee vendor exists in the company code the employee needs it in.",
+     "E1P LFB1 has a row with LFB1-PERNR = this PERNR and BUKRS = the needed company code (IT0017 travel company "
+     "code if maintained, else IT0001). LFB1-PERNR is the link RPRAPA00 itself uses to find the vendor.", "None."),
+    ("Vendor only in other company code(s)", "Vendor status; sheet 'Vendor in other CoCd'",
+     "The person HAS an employee vendor, but not in the company code they need it in now. Typical after a transfer: "
+     "the vendor still sits in the old company code and was never extended to the new one.",
+     "E1P LFB1 has rows with LFB1-PERNR = this PERNR, but none with BUKRS = the needed company code. Column 'Vendor "
+     "exists in company codes' shows where it is.",
+     "Check 'CREA_CC would extend it?': if the new company code is in a CREATE variant, the next run should extend "
+     "the vendor; if not, the company code needs adding to a variant (or the vendor extended manually by VMD)."),
+    ("Missing – no employee vendor at all", "Vendor status",
+     "No vendor anywhere for this PERNR.", "E1P LFB1 has no row with LFB1-PERNR = this PERNR in any company code.",
+     "Read 'Cause (if not OK)'."),
+    ("Multiple vendors in company code", "Vendor status; sheet 'Duplicate vendors'",
+     "More than one vendor is linked to the PERNR in the same company code – ITT error 'Multiple vendor IDs exist'.",
+     "E1P LFB1: 2+ vendor numbers with the same PERNR + BUKRS (often old E+GIN and new EV+PERNR).",
+     "VMD/FI to unlink or block the old one."),
+    ("Vendor exists but posting block / deletion flag", "Vendor status",
+     "The vendor exists but can't be used.", "E1P LFB1-SPERR (posting block) or LOEVM (deletion flag) set.",
+     "Check with VMD whether the block is intended."),
+
+    ("SECTION", "Cause (if not OK) – checked in this order, first match wins (sheet 'At risk')"),
+    ("0 Leaver / not active in H1P", "Cause", "The employee isn't active, so no vendor is expected.",
+     "H1P PA0000 employment status (record valid today) is not 3 (active).", "Probably none."),
+    ("1 Vendor blocked / flagged for deletion", "Cause", "See 'Vendor exists but …' above.",
+     "E1P LFB1-SPERR / LOEVM.", "VMD."),
+    ("1a Company code does not exist in E1P", "Cause",
+     "The company code isn't set up in E1P at all, so E1P can never hold a vendor for it.",
+     "Company code not in E1P T001 extract.", "Scope question: which finance system does ITT post to for it?"),
+    ("1b Company code not in any RPRAPA00 CREATE variant", "Cause",
+     "E1P knows the company code, but no vendor-creation run covers it, so vendors are never created.",
+     "Company code not in any EE_INI_WF_* variant (RPRAPA00 variant extract, fields company code / CREA_CC).",
+     "Config: add the company code to a CREATE variant."),
+    ("2 Not in E1P HR copy (IDoc/ALE)", "Cause",
+     "The employee never arrived in E1P's copy of the HR data, so RPRAPA00 (which reads E1P) can't see them.",
+     "PERNR in H1P PA0001 but not in the E1P PA0001 extract.", "Check HRMD_A IDocs (H1P WE02/SM58, E1P WE02)."),
+    ("3a / 3b E1P has another company code", "Cause",
+     "E1P's HR copy shows a different company code than H1P – vendor exists there (3a) or not (3b).",
+     "E1P PA0001-BUKRS (valid today) ≠ H1P PA0001-BUKRS; 3a if E1P LFB1 has the PERNR in E1P's company code.",
+     "Company code mapped differently (e.g. NONL), or the latest IDoc hasn't been applied."),
+    ("4 E1P employment status differs", "Cause", "E1P still thinks the employee is (in)active differently from H1P.",
+     "E1P PA0000 status ≠ H1P PA0000 status, or no E1P PA0000 record.", "Check the HRMD_A IDoc."),
+    ("5 Company code has no employee vendors at all", "Cause",
+     "Nobody in this company code has an employee vendor – a setup/scope gap, not an individual problem.",
+     "E1P LFB1 has no employee vendors (EV/E…) for the company code.", "Scope/config."),
+    ("6c Bank/address future dated", "Cause", "The data exists but only starts later; the vendor will follow.",
+     "E1P PA0006 sub 1 / PA0009 sub 2 records exist but all start after today.", "None – recheck after that date."),
+    ("6 No permanent address", "Cause", "RPRAPA00 skips employees without IT0006 subtype 1.",
+     "No E1P PA0006 subtype 1 record valid today.", "Data: maintain the address in People Connect."),
+    ("6b No bank details", "Cause", "RPRAPA00 skips employees without IT0009 subtype 2.",
+     "No E1P PA0009 subtype 2 record valid today.", "Data: maintain payment info in People Connect."),
+    ("7 City missing in address", "Cause", "The vendor create (XK01) rejects an address without a city.",
+     "E1P PA0006 sub 1 valid today has an empty city (ORT01).", "Data."),
+    ("7b Data will fail vendor creation", "Cause; sheet 'Pre-create risks'",
+     "The data is there but XK01 would reject it (postal code, region, bank key/account, payment method, template "
+     "vendor, vendor number already taken).",
+     "HR values checked against E1P config extracts (T005, T005S, BNKA, T042Z, T012, template vendors in LFB1) and "
+     "the team's SM35 findings.", "Fix the value named in 'Pre-create risks'."),
+    ("8 HR data looks fine", "Cause",
+     "Nothing in the extracts explains it – the problem is on the job side.",
+     "All the checks above passed.",
+     "Check the vendor job (S01 spool, S02 job log, SM35 session). Known job-side cause: S01 and S02 of a chain run "
+     "on different servers, so S02 reads an older work file."),
+
+    ("SECTION", "H1P vs E1P comparisons (sheets 'Bank H1P vs E1P', 'Address H1P vs E1P', columns in 'Active in scope')"),
+    ("Same", "Bank / Address H1P vs E1P", "E1P's copy matches H1P.",
+     "H1P and E1P PA0009 sub 2 / PA0006 (record valid today) compared field by field.", "None."),
+    ("Different: <fields>", "Bank / Address H1P vs E1P",
+     "E1P has the record but some fields differ – usually a later H1P change that didn't replicate.",
+     "Same comparison; the differing field names are listed (values masked).", "Check the HRMD_A IDoc for the change."),
+    ("Missing in E1P", "Bank / Address H1P vs E1P", "H1P has the record, E1P doesn't – it never replicated.",
+     "Record valid today in H1P, none in E1P.", "Check HRMD_A IDocs (SM58 'Transaction executing' is a known cause)."),
+]
+
+
+def write_categories(xw):
+    """v28: sheet 'Categories explained' – meaning, how decided, what to do, for every category."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    ws = xw.book.create_sheet("Categories explained")
+    hdr = ["Category / value", "Where you see it", "What it means", "How the script decided it (extract + rule)",
+           "What to do"]
+    ws.append(hdr)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    fill = PatternFill("solid", fgColor="DDEBF7")
+    for row in CATEGORIES:
+        if row[0] == "SECTION":
+            ws.append([row[1]])
+            r = ws.max_row
+            ws.cell(r, 1).font = Font(bold=True)
+            for col in range(1, 6):
+                ws.cell(r, col).fill = fill
+        else:
+            ws.append(list(row))
+    for col, w in zip("ABCDE", (38, 28, 55, 65, 45)):
+        ws.column_dimensions[col].width = w
+    for r in ws.iter_rows(min_row=2):
+        for c in r:
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+    ws.freeze_panes = "A2"
+    PROG.note("sheet 'Categories explained': %d categories" % sum(1 for r in CATEGORIES if r[0] != "SECTION"))
 
 
 def write_dashboard(xw, active_scope):
@@ -2306,7 +2431,7 @@ def run(folder: Path):
     summary["How it was found"] = summary["Item"].map(how_found)
 
     PROG.step("Writing the Excel workbook")
-    out = folder / f"Vendor_Liveness_Check_{TODAY:%Y%m%d}_v27.xlsx"
+    out = folder / f"Vendor_Liveness_Check_{TODAY:%Y%m%d}_v28.xlsx"
     with pd.ExcelWriter(out, engine="openpyxl") as xw:
         summary.to_excel(xw, sheet_name="Summary", index=False)
         PROG.note("sheet 'Summary': %s rows" % format(len(summary), ","))
@@ -2744,6 +2869,10 @@ def run(folder: Path):
         ])
         if len(active_scope):                                     # v24
             write_dashboard(xw, full_scope)
+        write_categories(xw)                                      # v28
+        _wb = xw.book                                             # v28: right after the Dashboard / detail
+        _wb.move_sheet("Categories explained",
+                       offset=min(2, len(_wb.sheetnames) - 1) - _wb.sheetnames.index("Categories explained"))
         PROG.note("formatting sheets (freeze header, filters, column widths)")
         from openpyxl.styles import Alignment as _A, Font as _F
         for ws in xw.book.worksheets:
