@@ -818,7 +818,8 @@ def write_dashboard(xw, active_scope):
     ws.row_dimensions[2].height = 24.6
     put("B3", f"Run {TODAY:%d.%m.%Y} - live ITT company codes, active employees. Section A covers every group; "
               f"the cards and sections B and 1-7 count the main group only (EE groups other than "
-              f"{', '.join(sorted(KNOWN_PERSG))}; EE group 9, company code SLB8 and IS PERNRs left out)."
+              f"{', '.join(sorted(KNOWN_PERSG))}; EE group 9, company code SLB8 and IS PERNRs left out). "
+              f"Exact population and all filters: sheet 'Summary', columns E-I."
               + ("" if team_data else " No team SM35 findings in this run, so every missing vendor shows as "
                                        "'Not attempted'."), 9, color=MUTED)
 
@@ -2301,6 +2302,63 @@ def run(folder: Path):
         print("Extracts pulled: " + ext_range)
     else:
         ext_range = "n/a"
+    # v28: population funnel – which employees the headline numbers are about
+    _pa = emp_all
+    _lv = _pa[_pa["Live"] == "Yes"]
+    _ac = _lv[_lv["Status"] == "Active"] if f_pa0 else _lv
+    _ex = _ac[_ac["Excluded"] != ""]
+    _ex9 = int(_ex["Excluded"].str.contains("employee group").sum())
+    _exc = int(_ex["Excluded"].str.contains("company code").sum())
+    _rest = _ac[_ac["Excluded"] == ""]
+    _is = _rest[_rest["IS"]]
+    _rest = _rest[~_rest["IS"]]
+    _pg = (_rest["PERSG"] if "PERSG" in _rest and _rest["PERSG"] is not None
+           else pd.Series("", index=_rest.index)).fillna("").astype(str).str.strip()
+    _kn = _rest[_pg.isin(KNOWN_PERSG)]
+    _main = _rest[~_pg.isin(KNOWN_PERSG)]
+    POP_STEPS = [
+        ("1", "H1P employees with a PA0001 record valid today", f"H1P PA0001: BEGDA ≤ {TODAY:%d.%m.%Y} ≤ ENDDA, one row per PERNR",
+         len(_pa), ""),
+        ("2", f"…in a live ITT company code / org unit ({LIVE_COLUMN})",
+         "ZHUM_LIVENESS rules valid today with the Live ITT box ticked; most specific rule wins", len(_lv),
+         len(_pa) - len(_lv)),
+        ("3", "…and active", "H1P PA0000 employment status 3 (active) today" if f_pa0 else "NOT APPLIED – no PA0000 file",
+         len(_ac), len(_lv) - len(_ac)),
+        ("4", f"…not EE group {'/'.join(sorted(EXCLUDE_PERSG))} and not company code {'/'.join(sorted(EXCLUDE_BUKRS))}",
+         f"H1P PA0001-PERSG = {'/'.join(sorted(EXCLUDE_PERSG))} ({_ex9:,}) or PA0001-BUKRS = "
+         f"{'/'.join(sorted(EXCLUDE_BUKRS))} ({_exc:,}) removed – they don't need an employee vendor",
+         len(_ac) - len(_ex), len(_ex)),
+        ("5", "…not an IS PERNR", "Company code BMHR/BM51 removed – the person's local PERNR carries the vendor",
+         len(_ac) - len(_ex) - len(_is), len(_is)),
+        ("6", f"…not EE group {' / '.join(sorted(KNOWN_PERSG))}",
+         "International Mobile / Intl Commuter shown separately (People Connect doesn't force an address for them)",
+         len(_main), len(_kn)),
+        ("=", "MAIN POPULATION – the Dashboard cards and sections B, 1-7",
+         "Requirement group 'Main – other EE groups' on 'Active in scope'", len(_main), ""),
+    ]
+    POP_OPTIONS = [
+        ("Live ITT company codes only (ZHUM_LIVENESS)", "Applied", "Employees outside live company codes are not counted."),
+        ("Record valid today (PA0001, PA0000, PA0006, PA0009, PA0017)", "Applied",
+         f"'Today' = run date {TODAY:%d.%m.%Y}. Future-dated records count from their start date."),
+        ("Active employees only (PA0000 status 3)", "Applied" if f_pa0 else "Not applied (no PA0000 file)",
+         "The 'At risk' sheet also lists leavers, as cause 0, so it is larger than the main population."),
+        (f"Exclude employee group {'/'.join(sorted(EXCLUDE_PERSG))} (External/Contract)", "Applied", "Agreed: no employee vendor needed."),
+        (f"Exclude company code {'/'.join(sorted(EXCLUDE_BUKRS))}", "Applied",
+         "Agreed: no employee vendor needed. (v23–v27 treated SLB8 as a cost centre, so nobody was excluded for it.)"),
+        ("Skip IS PERNRs (company codes BMHR/BM51)", "Applied", "The local PERNR carries the vendor."),
+        (f"EE groups {' / '.join(sorted(KNOWN_PERSG))} (International Mobile / Intl Commuter)", "Shown separately",
+         "Not in the main numbers; visible in section A and on 'Active in scope' (Requirement group 'Known')."),
+        ("Company code used: IT0017 travel company code over IT0001", "Applied",
+         "If IT0017 is maintained and different, the vendor is expected there (same rule as RPRAPA00)."),
+        ("Company codes that don't exist in E1P (cause 1a)", "Counted, not filtered",
+         "Included in the numbers with cause 1a. Remove them if they are agreed to be out of scope."),
+        ("Company codes in no RPRAPA00 CREATE variant (cause 1b)", "Counted, not filtered", "Included with cause 1b."),
+        ("Bank / address future dated (cause 6c)", "Counted, not filtered", "Vendor expected from the start date."),
+        ("Cost centre filters", "Not applied", "No cost centre is excluded."),
+        ("People Connect population (non-contract, live)", "Not applied yet", "Pending the PC extract comparison."),
+        ("Country or company code selection", "Not applied", "All live company codes are included."),
+    ]
+
     # summary
     summary = pd.DataFrame([
         ("Run date", TODAY.strftime("%Y-%m-%d")),
@@ -2439,6 +2497,19 @@ def run(folder: Path):
         _ws = xw.sheets["Summary"]
         _ws.column_dimensions["A"].width, _ws.column_dimensions["B"].width = 60, 25
         _ws.column_dimensions["C"].width = 100
+        # v28: population used for the numbers, and the filters that could be used
+        _r = add_block(_ws, 5, 1, ["Step", "Population used for these numbers", "Rule (extract / field)",
+                                   "Employees left", "Removed at this step"],
+                       [(a, b, c, d, e) for a, b, c, d, e in POP_STEPS])
+        add_block(_ws, 5, _r, ["Possible population filter", "In this run", "Note"],
+                  [(a, b, c) for a, b, c in POP_OPTIONS],
+                  intro=("Which filters are applied?", "Every filter that has been discussed for this population, "
+                                                       "and whether this run applies it. Change the constants at the "
+                                                       "top of the script (EXCLUDE_PERSG, EXCLUDE_BUKRS, KNOWN_PERSG) "
+                                                       "to change them."))
+        for _c, _w in (("E", 8), ("F", 55), ("G", 60), ("H", 16), ("I", 18)):
+            _ws.column_dimensions[_c].width = _w
+            LEGEND_COLS.setdefault("Summary", {})[ord(_c) - 64] = _w
         for _row in _ws.iter_rows(min_row=2, min_col=3, max_col=3):
             for _c in _row:
                 _c.alignment = _Al(wrap_text=True, vertical="top")
