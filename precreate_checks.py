@@ -168,8 +168,16 @@ def run_checks(folder, people, addr_now, bank_now, ven, tmpl, cocd_country, read
             return {}, {}
         cols = {k: _col(df, k, pick) for k in keys}
         d = df.drop_duplicates("_P", keep="last")
-        vals = {p: {k: (str(r[c]).strip() if c else None) for k, c in cols.items()}
-                for p, r in zip(d["_P"], d.to_dict("records"))}
+
+        def _last(c):                     # same value to_dict('records') gives when a column name repeats: the last
+            x = d.loc[:, c]
+            return (x.iloc[:, -1] if isinstance(x, pd.DataFrame) else x).tolist()
+        # v29: column-wise instead of d.to_dict('records') over the whole (wide) table – same values, much faster
+        arrs = {k: _last(c) for k, c in cols.items() if c}
+        pl = d["_P"].tolist()
+        vals = {}
+        for i, p in enumerate(pl):
+            vals[p] = {k: (str(arrs[k][i]).strip() if c else None) for k, c in cols.items()}
         return vals, cols
     addr, acols = per_pernr(addr_now, ["land1", "pstlz", "region"])
     bank, bcols = per_pernr(bank_now, ["banks", "bankl", "bankn", "zlsch"])

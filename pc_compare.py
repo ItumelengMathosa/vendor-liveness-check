@@ -19,7 +19,7 @@ Files (in the folder): the PC export (name contains 'bankrecon' or 'pc_', or pas
 H1P_PA0709, H1P_PA0001, H1P_PA0009 (and optionally E1P_PA0009). No account number, IBAN or name is
 written out: only 'same / differs', and for differences the last 4 characters + length.
 
-Run:  python3 pc_compare.py ~/Documents/VendorData [--pc <file name>]
+Run:  python3 pc_compare.py ~/Documents/VendorData [--pc <file name>] [--no-cache]
 Out:  PC_vs_H1P_<date>.xlsx in the same folder.
 """
 import re
@@ -101,9 +101,41 @@ def mask(v):
     return ("…" + v[-4:] if len(v) > 4 else "…") + f" ({len(v)})"
 
 
-def read_pc(path):
-    print(f"Reading PC export {path.name} (large Excel files take a few minutes)…", flush=True)
+PC_CACHE_VERSION = 1
+
+
+def read_pc_raw(path):
+    """The PC Excel as text, cached in <folder>/.vendor_check_cache while the file is unchanged (big Excel files
+    take minutes to read; the cache takes seconds). --no-cache forces a fresh read."""
+    import pickle
+    st = path.stat()
+    stamp = ("pc", str(path.resolve()), st.st_size, st.st_mtime_ns, PC_CACHE_VERSION, pd.__version__)
+    cf = V._cache_file(path)
+    if V.USE_CACHE and cf.exists():
+        try:
+            with open(cf, "rb") as fh:
+                saved, raw = pickle.load(fh)
+            if saved == stamp:
+                print(f"Reading PC export {path.name}: from cache (file unchanged)")
+                return raw
+        except Exception:                                                  # noqa: BLE001
+            pass
+    print(f"Reading PC export {path.name} (large Excel files take a few minutes the first time)…", flush=True)
     raw = pd.read_excel(path, header=None, dtype=str).fillna("")
+    if V.USE_CACHE:
+        try:
+            cf.parent.mkdir(exist_ok=True)
+            tmp = cf.with_suffix(".tmp")
+            with open(tmp, "wb") as fh:
+                pickle.dump((stamp, raw), fh, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.replace(cf)
+        except Exception:                                                  # noqa: BLE001
+            pass
+    return raw
+
+
+def read_pc(path):
+    raw = read_pc_raw(path)
     top = raw.head(15)
     hdr = int(top.apply(lambda r: (r.str.strip() != "").sum(), axis=1).idxmax())
     df = raw.iloc[hdr + 1:].copy()

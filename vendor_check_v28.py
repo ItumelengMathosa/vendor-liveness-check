@@ -24,7 +24,7 @@ The file name decides what a file is (the name only has to CONTAIN the key):
   "errors only" mode: it explains the existing errors but cannot list at-risk employees.
   An LFB1 file without 'e1p' in its name (e.g. H1P_LFB1) is ignored with a warning.
 
-Run:   python3 vendor_check_v28.py  "<folder with the extracts>"
+Run:   python3 vendor_check_v28.py  "<folder with the extracts>"   [--no-cache]
 Out:   Vendor_Liveness_Check_<date>_v28.xlsx in the same folder.
 Needs: Python 3 with pandas and openpyxl  (pip install pandas openpyxl)
 
@@ -62,6 +62,9 @@ v24 (8 Dec 2026):
     per missing vendor, with Issue group / Specific issue); hidden 'Error Mapping', 'Notes & Method', 'chart_data'.
     Dashboard counts are formulas on the detail tab, so re-classifying a row there updates the Dashboard.
   - read_table checks empty / repeated-heading rows column by column (v23 needed > 2 GB for a 186k x 78 LFB1)
+v28c (10 Dec 2026): faster – C-parser file reading, cache of parsed extracts (.vendor_check_cache, re-read when a
+     file changes; --no-cache forces a fresh read), faster Excel writing and grouping. Output identical to v28b
+     (checked cell by cell, including formatting).
 v28b (10 Dec 2026): SLB8 is the CONTROLLING AREA (PA0001-KOKRS, SE16 heading 'COAr') – exclusion fixed.
 v28 (9 Dec 2026): new sheet 'Categories explained' (every status / cause: meaning, how the script decided it
      from which extract, what to do). SLB8 is a COMPANY CODE (PA0001-BUKRS), not a cost centre; KOSTL no longer needed.
@@ -78,6 +81,8 @@ v22 (4 Dec 2026), from the team's SM35 findings ('Vendor Creation Status' / 'Rea
     'Unsuccessful' cases the checks catch
   - no account numbers, names or postal codes in the output – only lengths and patterns
 """
+import csv
+import io
 import re
 import sys
 import time
@@ -154,9 +159,21 @@ def join_sorted(x):
 def agg_join(df, keys, col):
     """Faster replacement for df.groupby(keys)[col].agg(lambda s: ', '.join(sorted(set(s)))):
     de-duplicates and sorts once, then joins per group."""
-    d = df[list(keys) + [col]] if isinstance(keys, (list, tuple)) else df[[keys, col]]
+    multi = isinstance(keys, (list, tuple))
+    d = df[list(keys) + [col]] if multi else df[[keys, col]]
     d = d.drop_duplicates().sort_values(col)
-    return d.groupby(keys, sort=True)[col].agg(", ".join)
+    d = d[d[list(keys) if multi else [keys]].notna().all(axis=1)]          # groupby drops missing keys too
+    # v29: plain dict instead of groupby().agg(", ".join) – same result, much faster on 100k+ groups
+    groups = {}
+    kv = zip(*(d[k].tolist() for k in keys)) if multi else d[keys].tolist()
+    for k, v in zip(kv, d[col].tolist()):
+        groups.setdefault(k, []).append(v)
+    out = pd.Series({k: ", ".join(v) for k, v in groups.items()}, dtype=object)
+    if len(out):
+        out = out.sort_index()
+    out.index.names = list(keys) if multi else [keys]
+    out.name = col
+    return out
 
 # ---------------------------------------------------------------- settings
 LIVE_COLUMN = "Live ITT"      # which liveness column decides "in scope"
@@ -285,6 +302,49 @@ def add_block(ws, col, row, headers, rows, intro=None):
         LEGEND_COLS.setdefault(ws.title, {})[col + j] = 45
     return row + len(rows) + 2
 
+def fast_records(df):
+    """v29: same as df.to_dict('records') (column values as Python objects), built column-wise – much faster."""
+    cols = list(df.columns)
+    return [dict(zip(cols, vals)) for vals in zip(*(df[c].tolist() for c in cols))] if len(df) else []
+
+
+def _cell_value(v):
+    """The value pandas' Excel writer would put in a cell (missing -> '', inf -> 'inf')."""
+    if v is None or v is pd.NA or v is pd.NaT:
+        return ""
+    if isinstance(v, float):
+        if v != v:
+            return ""
+        if v == float("inf"):
+            return "inf"
+        if v == float("-inf"):
+            return "-inf"
+    return v
+
+
+def write_df(xw, df, sheet_name):
+    """v29: same sheet as df.to_excel(xw, sheet_name=..., index=False), written faster for large tables:
+    pandas writes the (styled) heading row, the data rows are appended in one pass. Tables with dates / times
+    or few rows go through pandas unchanged."""
+    import datetime as _dt
+    simple = len(df) >= 2000 and all(str(t) in ("object", "str", "string", "bool", "boolean") or
+                                      str(t).startswith(("int", "float", "Int", "Float")) for t in df.dtypes)
+    if simple:
+        for i, t in enumerate(df.dtypes):
+            if str(t) == "object" and any(isinstance(v, (_dt.date, _dt.time, _dt.timedelta))
+                                          for v in df.iloc[:, i].tolist()):
+                simple = False
+                break
+    if not simple:
+        df.to_excel(xw, sheet_name=sheet_name, index=False)
+        return
+    df.head(0).to_excel(xw, sheet_name=sheet_name, index=False)
+    ws = xw.book[sheet_name]
+    cols = [[_cell_value(v) for v in df.iloc[:, i].tolist()] for i in range(df.shape[1])]
+    for row in zip(*cols):
+        ws.append(row)
+
+
 def find_files(folder: Path, stem: str, e1p=None):
     """Files whose name CONTAINS the key, newest first.
     e1p=True: only names containing 'e1p'; e1p=False: only names NOT containing 'e1p'."""
@@ -311,7 +371,70 @@ def find_file(folder: Path, stem: str, required: bool, e1p=None):
     return hits[0]
 
 
+def _split_lines(lines, sep):
+    """v29: same result as splitting every line on `sep`, stripping each cell, dropping '----' lines and padding
+    short rows with '' – but done by pandas' C parser instead of a Python loop (several times faster)."""
+    if not lines:
+        return pd.DataFrame(dtype=str)
+    counts = np.fromiter((l.count(sep) for l in lines), dtype=np.int64, count=len(lines))
+    width = int(counts.max()) + 1
+    raw = pd.read_csv(io.StringIO("\n".join(lines)), sep=sep, header=None, names=range(width), dtype=str,
+                      quoting=csv.QUOTE_NONE, keep_default_na=False, na_filter=False, engine="c",
+                      skip_blank_lines=False, escapechar=None, comment=None)
+    keep = np.zeros(len(raw), dtype=bool)
+    for c in raw.columns:
+        v = raw[c].str.strip()
+        raw[c] = v
+        keep |= ~v.str.fullmatch(r"[-+ ]*").to_numpy(dtype=bool)          # a ----/+--- separator line
+    if not keep.any():
+        return pd.DataFrame(dtype=str)
+    raw = raw[keep].reset_index(drop=True)
+    return raw.iloc[:, :int(counts[keep].max()) + 1]                      # width of the kept rows only
+
+
+CACHE_VERSION = 1                 # v29: bump whenever _read_table_parse changes how a file is turned into a table
+USE_CACHE = "--no-cache" not in sys.argv
+
+
+def _cache_file(path: Path):
+    import hashlib
+    return path.parent / ".vendor_check_cache" / (hashlib.sha1(str(path.resolve()).encode()).hexdigest() + ".pkl")
+
+
 def read_table(path: Path) -> pd.DataFrame:
+    """v29: read_table with a cache. A parsed extract is kept in <folder>/.vendor_check_cache and re-used only
+    while the file is unchanged (same size and modified time) and the reader is the same version; anything else
+    re-reads the file. Delete the folder or run with --no-cache to force a fresh read."""
+    import pickle
+    st = path.stat()
+    stamp = (str(path.resolve()), st.st_size, st.st_mtime_ns, CACHE_VERSION, pd.__version__)
+    cf = _cache_file(path)
+    if USE_CACHE and cf.exists():
+        t0 = time.perf_counter()
+        try:
+            with open(cf, "rb") as fh:
+                saved_stamp, df = pickle.load(fh)
+            if saved_stamp == stamp:
+                PROG.note(f"read {path.name}: {len(df):,} rows × {df.shape[1]} columns from cache in "
+                          f"{time.perf_counter() - t0:.1f}s (file unchanged)")
+                FILES_READ[path] = len(df)
+                return df.copy()
+        except Exception:                                                  # noqa: BLE001 – unreadable cache: re-read
+            pass
+    df = _read_table_parse(path)
+    if USE_CACHE:
+        try:
+            cf.parent.mkdir(exist_ok=True)
+            tmp = cf.with_suffix(".tmp")
+            with open(tmp, "wb") as fh:
+                pickle.dump((stamp, df), fh, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.replace(cf)
+        except Exception:                                                  # noqa: BLE001 – cache is optional
+            pass
+    return df
+
+
+def _read_table_parse(path: Path) -> pd.DataFrame:
     """Read xlsx/csv/SE16N text export; find the header row; all values as text."""
     t_read = time.perf_counter()
     if path.suffix.lower() in (".xlsx", ".xls"):
@@ -327,10 +450,7 @@ def read_table(path: Path) -> pd.DataFrame:
                 text = data.decode("cp1252", errors="replace")      # SAP default codepage export
         lines = [l for l in text.splitlines() if l.strip()]
         sep = "\t" if sum(l.count("\t") for l in lines[:20]) else ("|" if "|" in text else (";" if text.count(";") > text.count(",") else ","))
-        rows = [[c.strip() for c in l.split(sep)] for l in lines]
-        rows = [r for r in rows if not all(set(c) <= set("-+ ") for c in r)]  # drop ---- lines
-        width = max(len(r) for r in rows)
-        raw = pd.DataFrame([r + [""] * (width - len(r)) for r in rows], dtype=str)
+        raw = _split_lines(lines, sep)
     raw = raw.fillna("")
     # header = first row with >= 2 recognisable column names
     known = {a for v in list(ALIASES.values()) + list(LIVE_ALIASES.values()) + list(ORG_ALIASES.values()) for a in v}
@@ -748,7 +868,7 @@ def write_dashboard(xw, active_scope):
                     if "EE group" in ms else "(blank)",
         "Requirement group": ms["Requirement group"].values if "Requirement group" in ms else REQ_MAIN,
     })
-    det.to_excel(xw, sheet_name=DETAIL, index=False)
+    write_df(xw, det, DETAIL)
     det_all = det
     det = det_all[det_all["Requirement group"] == REQ_MAIN]          # v27: sections 1-7 count the main group
     PROG.note("sheet '%s': %s rows" % (DETAIL, format(len(det), ",")))
@@ -762,7 +882,7 @@ def write_dashboard(xw, active_scope):
                       "Suggested issue type (unconfirmed)"]).size().reset_index(name="Rows")
             .rename(columns={"Cause / Reason": "Raw text in source"})
             .sort_values(["Source column", "Rows"], ascending=[False, False]))
-    emap.to_excel(xw, sheet_name="Error Mapping", index=False)
+    write_df(xw, emap, "Error Mapping")
     xw.sheets["Error Mapping"].sheet_state = "hidden"
     notes = [
         "How this workbook was built",
@@ -1431,8 +1551,12 @@ def run(folder: Path):
         if c7b and c7e:
             g = g[(p7[c7b].map(to_date) <= TODAY) & (p7[c7e].map(to_date) >= TODAY)]
         g = g[(g["PERNR"] != "") & (g["GIN"] != "")]
-        return (dict(zip(g["PERNR"], g["GIN"])),
-                g[["GIN", "PERNR"]].drop_duplicates().sort_values("PERNR").groupby("GIN")["PERNR"].agg(list).to_dict())
+        # v29: dict instead of groupby().agg(list) – same lists (PERNRs sorted), same key order, much faster
+        gp = g[["GIN", "PERNR"]].drop_duplicates().sort_values("PERNR")
+        by_gin = {}
+        for gn, pn in zip(gp["GIN"].tolist(), gp["PERNR"].tolist()):
+            by_gin.setdefault(gn, []).append(pn)
+        return dict(zip(g["PERNR"], g["GIN"])), {k: by_gin[k] for k in sorted(by_gin)}
     if f_709:
         gin_of, pernrs_of_gin = read_gin(f_709, "PA0709 (" + f_709.name + ")")
     gin_e1p_norm = {}
@@ -1544,6 +1668,7 @@ def run(folder: Path):
                    ("zlsch", "Payment method"), ("emftx", "Payee"), ("bkref", "Bank reference")]
     bank_cmp, bank_cmp_info, bank_cmp_of = pd.DataFrame(), [], {}
 
+    @lru_cache(maxsize=None)                               # v29: pure function – each value worked out once
     def _bnorm(x, key):
         t = re.sub(r"\s+", " ", str(x).strip().upper())
         if re.fullmatch(r"\d+\.0", t):
@@ -1589,7 +1714,7 @@ def run(folder: Path):
         m = h9.merge(e9, on=["PERNR", "SUBTY"], how="outer", suffixes=("_H", "_E"), indicator=True)
         m = m[m["SUBTY"].isin(e_subs)]                            # subtypes E1P never has are reported, not compared
         rows = []
-        for r in m.to_dict("records"):
+        for r in fast_records(m):
             if r["_merge"] == "left_only":
                 res, diff = "Missing in E1P", []
             elif r["_merge"] == "right_only":
@@ -1652,6 +1777,7 @@ def run(folder: Path):
               + ", ".join(k for k, c in cols.items() if c))
         return d, {k for k, c in cols.items() if c}
 
+    @lru_cache(maxsize=None)                               # v29: pure function – each value worked out once
     def _anorm(x, key):
         t = re.sub(r"\s+", " ", str(x).strip().upper())
         t = "" if t == "NAN" else t
@@ -1674,7 +1800,7 @@ def run(folder: Path):
         m6 = h6.merge(e6, on=["PERNR", "SUBTY"], how="outer", suffixes=("_H", "_E"), indicator=True)
         m6 = m6[m6["SUBTY"].isin(e6_subs)]
         arows = []
-        for r in m6.to_dict("records"):
+        for r in fast_records(m6):
             if r["_merge"] == "left_only":
                 res, diff = "Missing in E1P", []
             elif r["_merge"] == "right_only":
@@ -2500,7 +2626,7 @@ def run(folder: Path):
     PROG.step("Writing the Excel workbook")
     out = folder / f"Vendor_Liveness_Check_{TODAY:%Y%m%d}_v28.xlsx"
     with pd.ExcelWriter(out, engine="openpyxl") as xw:
-        summary.to_excel(xw, sheet_name="Summary", index=False)
+        write_df(xw, summary, "Summary")
         PROG.note("sheet 'Summary': %s rows" % format(len(summary), ","))
         from openpyxl.styles import Alignment as _Al
         _ws = xw.sheets["Summary"]
@@ -2522,7 +2648,7 @@ def run(folder: Path):
         for _row in _ws.iter_rows(min_row=2, min_col=3, max_col=3):
             for _c in _row:
                 _c.alignment = _Al(wrap_text=True, vertical="top")
-        at_risk.to_excel(xw, sheet_name="At risk", index=False)
+        write_df(xw, at_risk, "At risk")
         PROG.note("sheet 'At risk': %s rows" % format(len(at_risk), ","))
         nxt = add_legend(xw.sheets["At risk"], len(at_risk.columns) + 2, [
             ("What this sheet shows", "Employees in a live ITT company code who have NO usable employee vendor in the "
@@ -2597,7 +2723,7 @@ def run(folder: Path):
             _pr = _pr.sort_values(["Check", "CoCd", "PERNR"])
         else:
             _pr = pd.DataFrame(columns=["PERNR", "GIN (PA0709)", "CoCd", "Check", "Detail", "Basis"])
-        _pr.to_excel(xw, sheet_name="Pre-create risks", index=False)
+        write_df(xw, _pr, "Pre-create risks")
         PROG.note("sheet 'Pre-create risks': %s rows" % format(len(_pr), ","))
         add_legend(xw.sheets["Pre-create risks"], len(_pr.columns) + 2, [
             ("What this sheet shows", "Employees still WITHOUT a vendor whose HR data the vendor create (XK01) "
@@ -2613,7 +2739,7 @@ def run(folder: Path):
             *[(k, str(v)) for k, v in pre_info],
         ])
         if len(active_scope):
-            full_scope.to_excel(xw, sheet_name="Active in scope", index=False)
+            write_df(xw, full_scope, "Active in scope")
             PROG.note("sheet 'Active in scope': %s rows" % format(len(full_scope), ","))
             add_legend(xw.sheets["Active in scope"], len(full_scope.columns) + 2, [
                 ("What this sheet shows", "Every ACTIVE employee in a live ITT company code – whether their vendor is "
@@ -2654,7 +2780,7 @@ def run(folder: Path):
                 ("At risk", "Cause added for employees without a usable vendor."),
             ])
         if len(addr_grp):                                                                     # v24
-            addr_grp.to_excel(xw, sheet_name="Missing address by EE group", index=False)
+            write_df(xw, addr_grp, "Missing address by EE group")
             xw.sheets["Missing address by EE group"].column_dimensions["G"].number_format = "0.0%"
             for _c in xw.sheets["Missing address by EE group"]["G"][1:]:
                 _c.number_format = "0.0%"
@@ -2675,7 +2801,7 @@ def run(folder: Path):
                 ("PA0001", "Grouped by employee group and subgroup."),
             ])
         if len(addr_cmp):                                                                     # v26
-            addr_cmp.to_excel(xw, sheet_name="Address H1P vs E1P", index=False)
+            write_df(xw, addr_cmp, "Address H1P vs E1P")
             PROG.note("sheet 'Address H1P vs E1P': %s rows" % format(len(addr_cmp), ","))
             add_legend(xw.sheets["Address H1P vs E1P"], len(addr_cmp.columns) + 2, [
                 ("What this sheet shows", "Employees whose IT0006 address valid today differs between H1P and E1P, or "
@@ -2696,7 +2822,7 @@ def run(folder: Path):
                 ("Compare", "Country, region, postal code, city, street – whichever columns are in both files."),
             ])
         if len(bank_cmp):                                                                     # v24
-            bank_cmp.to_excel(xw, sheet_name="Bank H1P vs E1P", index=False)
+            write_df(xw, bank_cmp, "Bank H1P vs E1P")
             PROG.note("sheet 'Bank H1P vs E1P': %s rows" % format(len(bank_cmp), ","))
             add_legend(xw.sheets["Bank H1P vs E1P"], len(bank_cmp.columns) + 2, [
                 ("What this sheet shows", "Employees whose IT0009 bank details valid today differ between H1P and E1P, "
@@ -2717,7 +2843,7 @@ def run(folder: Path):
                             "columns are in both files."),
             ])
         if len(old_cocd):
-            old_cocd.to_excel(xw, sheet_name="Vendor in other CoCd", index=False)
+            write_df(xw, old_cocd, "Vendor in other CoCd")
             PROG.note("sheet 'Vendor in other CoCd': %s rows" % format(len(old_cocd), ","))
             add_legend(xw.sheets["Vendor in other CoCd"], len(old_cocd.columns) + 2, [
                 ("What this sheet shows", "Active employees with NO vendor in their current company code, but a vendor "
@@ -2738,7 +2864,7 @@ def run(folder: Path):
                 ("RPRAPA00 variants", "Checked whether the current company code is in a CREATE variant."),
             ])
         if len(disc):
-            disc.to_excel(xw, sheet_name="H1P vs E1P discrepancies", index=False)
+            write_df(xw, disc, "H1P vs E1P discrepancies")
             PROG.note("sheet 'H1P vs E1P discrepancies': %s rows" % format(len(disc), ","))
             add_legend(xw.sheets["H1P vs E1P discrepancies"], len(disc.columns) + 2, [
                 ("What this sheet shows", "Active employees whose E1P company code differs from H1P, or who are missing "
@@ -2761,7 +2887,7 @@ def run(folder: Path):
                 ("Next step", "Check these PERNRs in WE02/BD87 (HRMD_A) and SM37 (RBDMIDOC / PFAL) in H1P."),
             ])
         if len(is_sheet):
-            is_sheet.to_excel(xw, sheet_name="IS PERNRs (skipped)", index=False)
+            write_df(xw, is_sheet, "IS PERNRs (skipped)")
             PROG.note("sheet 'IS PERNRs (skipped)': %s rows" % format(len(is_sheet), ","))
             add_legend(xw.sheets["IS PERNRs (skipped)"], len(is_sheet.columns) + 2, [
                 ("What this sheet shows", "International-assignment PERNRs (company codes BMHR / BM51) in a live rule. "
@@ -2774,10 +2900,10 @@ def run(folder: Path):
                 ("H1P PA0000, PA0709, E1P LFB1", "Added status, GIN, other PERNRs and vendors."),
             ])
         if have_ven:
-            cov.to_excel(xw, sheet_name="Coverage by CoCd", index=False)
+            write_df(xw, cov, "Coverage by CoCd")
             PROG.note("sheet 'Coverage by CoCd': %s rows" % format(len(cov), ","))
         if len(pairs):
-            pairs.to_excel(xw, sheet_name="CoCd H1P vs E1P", index=False)
+            write_df(xw, pairs, "CoCd H1P vs E1P")
             PROG.note("sheet 'CoCd H1P vs E1P': %s rows" % format(len(pairs), ","))
             add_legend(xw.sheets["CoCd H1P vs E1P"], len(pairs.columns) + 2, [
                 ("What this sheet shows", "Only employees whose company code in E1P's copy of PA0001 differs from H1P, "
@@ -2876,12 +3002,12 @@ def run(folder: Path):
                                                                  "(duplicate vendors / FB104 aborts)."),
             ])
         if len(err_sum):
-            err_sum.to_excel(xw, sheet_name="Error summary", index=False)
+            write_df(xw, err_sum, "Error summary")
             PROG.note("sheet 'Error summary': %s rows" % format(len(err_sum), ","))
         (err_out if len(err_out) else pd.DataFrame({"Info": ["No errors file found (name must contain 'error')"]})
          ).to_excel(xw, sheet_name="Error check", index=False)
         if len(extracts):
-            extracts.to_excel(xw, sheet_name="Extracts used", index=False)
+            write_df(xw, extracts, "Extracts used")
             PROG.note("sheet 'Extracts used': %s rows" % format(len(extracts), ","))
             add_legend(xw.sheets["Extracts used"], len(extracts.columns) + 2, [
                 ("What this sheet shows", "Every extract the script read, and when it was pulled. All results are "
@@ -2894,7 +3020,7 @@ def run(folder: Path):
                 ("How to read it", "Extracts pulled on different days can disagree, e.g. a vendor created after the "
                                    "LFB1 extract shows as missing. Re-pull the oldest ones before sending results."),
             ])
-        unknown.to_excel(xw, sheet_name="Not live or not in table", index=False)
+        write_df(xw, unknown, "Not live or not in table")
         PROG.note("sheet 'Not live or not in table': %s rows" % format(len(unknown), ","))
         add_legend(xw.sheets["Not live or not in table"], 6, [
             ("What this sheet shows", "Employees whose company code is NOT in scope for ITT, grouped by company code. "
@@ -2926,7 +3052,7 @@ def run(folder: Path):
             if dc in lv.columns:   # show SAP's open end date as 9999-12-31 instead of the technical 2262-04-11
                 lv[dc] = lv[dc].map(lambda d: "" if pd.isna(d) else
                                     ("9999-12-31" if d >= pd.Timestamp("2262-01-01") else d.strftime("%Y-%m-%d")))
-        lv.to_excel(xw, sheet_name="Liveness (as read)", index=False)
+        write_df(xw, lv, "Liveness (as read)")
         PROG.note("sheet 'Liveness (as read)': %s rows" % format(len(lv), ","))
         add_legend(xw.sheets["Liveness (as read)"], len(lv.columns) + 2, [
             ("What this sheet shows", "The ZHUM_LIVENESS table exactly as the script understood it – one row per "
@@ -2987,6 +3113,7 @@ def run(folder: Path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    _args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if len(_args) != 1:
         sys.exit(__doc__)
-    run(Path(sys.argv[1]).expanduser())
+    run(Path(_args[0]).expanduser())
