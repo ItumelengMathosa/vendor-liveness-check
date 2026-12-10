@@ -3,6 +3,7 @@
 
 Each PC person is counted ONCE, at the first place the chain breaks
 (match: PC 'worker' = H1P PERNR; PC 'Person Id' is PC's own number, tried as GIN only as a fall-back):
+  0  Out of scope                  PC company code has no employees in H1P        -> other HR system, not compared
   1  Not in H1P                    the PC worker ID is not an H1P PERNR            -> replication (BIB), not a vendor issue
   1x Can't be linked               no worker ID on the person's PC rows            -> not a finding (export limitation)
   2  No current H1P assignment     PERNR(s) exist but no PA0001 record valid today
@@ -219,6 +220,7 @@ def main():
         worker_of.setdefault(gn, set()).add(w)
     any_worker = set(pc.loc[pc["W"] != "", "GIN"])
     gin_of_pernr = dict(zip(g["PERNR"], g["GIN"]))
+    h1p_cocds = set(a["CoCd"]) - {""}                    # company codes H1P has employees in today
     wk = set(pc.loc[pc["W"] != "", "W"])
     if wk:
         print(f"   check: PC 'worker' values that are H1P PERNRs: {len(wk & set(g['PERNR'])):,} of {len(wk):,} "
@@ -260,7 +262,9 @@ def main():
         pb = pc_bank.get((gin, cocd))
         hb = h9.get(pernr) if pernr else None
         diffs, detail = [], ""
-        if not pern and gin in any_worker:
+        if cocd.upper() not in h1p_cocds:
+            res = "0 Company code not in H1P (other HR system) – out of scope"
+        elif not pern and gin in any_worker:
             res = "1 Not in H1P – PC worker ID is not an H1P PERNR (replication – BIB)"
         elif not pern:
             res = "1x Can't be linked – no worker ID on the PC rows (no payment info in the export)"
@@ -302,7 +306,9 @@ def main():
         else:
             e_res = "" if not e9 else "n/a"
         eeg_for_pop = pc_eeg or h_eeg
-        if set(eeg_for_pop.split("/")) & EXCL_PC_EEG or h_kokrs in V.EXCLUDE_KOKRS:
+        if res.startswith("0 "):
+            grp = "Out of scope – company code not in H1P"
+        elif set(eeg_for_pop.split("/")) & EXCL_PC_EEG or h_kokrs in V.EXCLUDE_KOKRS:
             grp = "Excluded – EE group 9 / controlling area SLB8"
         elif set(eeg_for_pop.split("/")) & KNOWN_EEG:
             grp = "Known – EE group 1 / 2"
@@ -327,6 +333,7 @@ def main():
         ("Population – main", f"{len(main_):,} rows (EE groups other than 1, 2, 9; H1P controlling area not SLB8)"),
         ("Population – known (EE group 1/2)", int((out['Requirement group'] == 'Known – EE group 1 / 2').sum())),
         ("Population – excluded (EE group 9 / SLB8)", int(out['Requirement group'].str.startswith('Excluded').sum())),
+        ("Out of scope – company code not in H1P", int(out['Requirement group'].str.startswith('Out of scope').sum())),
         ("Match key", "PC worker ID = H1P PERNR (a person's PERNRs come from the worker IDs on their PC rows); "
                       "if a person has no worker ID, PC Person Id = H1P PA0709 GIN is tried. Neither: result 1x."),
         ("Bank compared", f"PC Standard Pay Type = {EXPENSE_PAY_TYPE}, record valid today, vs H1P IT0009 subtype "
@@ -342,6 +349,8 @@ def main():
         by.to_excel(xw, sheet_name="Summary", index=False, startrow=len(pop) + 3)
         out.to_excel(xw, sheet_name="PC vs H1P", index=False)
         legend = pd.DataFrame([
+            ("0 Company code not in H1P", "The PC company code has no employees in H1P today – it is run in another "
+                                          "HR system. Out of scope for this comparison."),
             ("1 Not in H1P", "The person's PC worker ID is not a PERNR in H1P. Replication (BIB) – fix in the "
                              "People Connect → H1P integration, not a vendor issue."),
             ("1x Can't be linked", "No worker ID on any of the person's PC rows (rows without payment info carry none) "
@@ -367,6 +376,10 @@ def main():
                 ws.column_dimensions[c[0].column_letter].width = 28
         xw.book["Summary"].column_dimensions["B"].width = 110
         xw.book["Legend"].column_dimensions["B"].width = 110
+    print("\nRequirement groups:")
+    print(out["Requirement group"].value_counts().to_string())
+    print("\nResult (first break) – MAIN group only (the numbers to report):")
+    print(main_["Result (first break)"].value_counts().to_string())
     print("\nResult (first break) – all groups:")
     print(out["Result (first break)"].value_counts().to_string())
     print(f"\nDone: {outf}")

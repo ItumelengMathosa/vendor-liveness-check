@@ -1721,8 +1721,12 @@ def run(folder: Path):
         names = dict(BANK_FIELDS)
         h9 = h9[h9["PERNR"].isin(set(emp["PERNR"]))]                 # v23 exclusions apply here too
         e9 = e9[e9["PERNR"].isin(set(emp["PERNR"]))]
-        e_subs = set(e9["SUBTY"])
+        # v28d: a subtype counts as 'replicated to E1P' only if E1P holds a real share of it (>= 100 records and
+        # >= 1% of H1P's); a handful of records (e.g. subtype 0) would otherwise show up as mass 'Missing in E1P'
+        _ec, _hc = e9["SUBTY"].value_counts(), h9["SUBTY"].value_counts()
+        e_subs = {x for x, n in _ec.items() if n >= 100 and n >= 0.01 * _hc.get(x, 0)}
         skipped = sorted(set(h9["SUBTY"]) - e_subs)
+        barely = {x: int(_ec[x]) for x in skipped if x in _ec}
         m = h9.merge(e9, on=["PERNR", "SUBTY"], how="outer", suffixes=("_H", "_E"), indicator=True)
         m = m[m["SUBTY"].isin(e_subs)]                            # subtypes E1P never has are reported, not compared
         rows = []
@@ -1757,7 +1761,8 @@ def run(folder: Path):
             res_short = act["Result"].map(lambda x: "Different" if x.startswith("Different") else x)
             bank_cmp_info = [("Fields compared", ", ".join(names[k] for k in keys) or "none"),
                              ("Subtypes compared (present in E1P file)", ", ".join("subtype " + x for x in sorted(e_subs)) or "none"),
-                             ("Subtypes only in H1P file (not compared – not in E1P at all)", ", ".join("subtype " + x for x in skipped) or "none"),
+                             ("Subtypes not compared (not, or hardly, in E1P – not replicated there)",
+                              ", ".join("subtype " + x + (f" (E1P {barely[x]} records)" if x in barely else "") for x in skipped) or "none"),
                              *[(f"   active: {k}", int(v)) for k, v in res_short.value_counts().items()],
                              # v28d: same counts per subtype, and how often each field differs
                              *[(f"   active, subtype {k}", int(v)) for k, v in
@@ -1851,7 +1856,12 @@ def run(folder: Path):
                              ("Subtypes only in H1P file (not compared – not in E1P at all)",
                               ", ".join("subtype " + x for x in sorted(h6_subs - e6_subs)) or "none"),
                              *[(f"   active, subtype {k}", int(v)) for k, v in short6.value_counts().sort_index().items()],
-                             *_field_diff_counts(act6["Result"], "   active, differing field")]
+                             *_field_diff_counts(act6["Result"], "   active, differing field"),
+                             # v28d: the most common region mismatches (codes only) – shows mapping patterns
+                             *[(f"   region mismatch (country H1P/E1P · region H1P/E1P): {k}", int(v)) for k, v in
+                               (act6.loc[act6["Result"].str.contains("Region", na=False), "Country H1P / E1P"] + " · "
+                                + act6.loc[act6["Result"].str.contains("Region", na=False), "Region H1P / E1P"])
+                               .value_counts().head(15).items()]]
         print("Address H1P vs E1P: " + " | ".join(f"{k}: {v}" for k, v in addr_cmp_info))
     else:
         print("Address H1P vs E1P: skipped – needs both an H1P PA0006 file and an E1P PA0006 file (name with 'e1p')")
