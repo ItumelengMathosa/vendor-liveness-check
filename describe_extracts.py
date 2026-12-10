@@ -49,8 +49,15 @@ def read_xlsx(path):
     except ImportError:
         return None
     out = {}
-    for sheet, df in pd.read_excel(path, sheet_name=None, dtype=str).items():
-        out[sheet] = [list(df.columns)] + df.fillna("").astype(str).values.tolist()
+    for sheet, df in pd.read_excel(path, sheet_name=None, dtype=str, header=None).items():
+        rows = df.fillna("").astype(str).values.tolist()
+        # skip title lines above the real header: the header is the first of the top 15 rows with the
+        # most filled cells (a title line like 'Exported to Excel on …' fills only one cell)
+        top = rows[:15]
+        best = max(range(len(top)), key=lambda i: (sum(1 for c in top[i] if c.strip()), -i)) if top else 0
+        if best:
+            print(f"  sheet '{sheet}': skipped {best} title row(s) above the header")
+        out[sheet] = rows[best:]
     return out
 
 
