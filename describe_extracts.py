@@ -3,9 +3,9 @@
 
 For each file: name, size, delimiter, number of rows, and per column the header plus the
 SHAPE of up to 3 sample values (letters -> A, digits -> 9, other characters kept, max 25 chars),
-the number of distinct values and how many are empty. Columns that look like dates or
-codes with few distinct values (<= 15) also show those values in full, since they are
-codes, not personal data – pass --no-codes to hide them.
+the number of distinct values and how many are empty. Short code columns (<= 15 distinct
+values, each <= 5 characters, e.g. employee group, company code, status) also show those
+values in full, since they are codes, not personal data – pass --no-codes to hide them.
 
 Usage:
   python3 describe_extracts.py <folder> [name filter] [--no-codes]
@@ -66,7 +66,7 @@ def describe(name, rows, delim, show_codes):
         distinct = set(filled)
         samples = list(dict.fromkeys(shape(v) for v in filled))[:3]
         line = f"  {i + 1:>3}. {h.strip()[:40]:<40} empty {len(vals) - len(filled):>7,} | distinct {len(distinct):>7,} | shapes {samples}"
-        if show_codes and 0 < len(distinct) <= 15 and not PERSONAL.search(h):
+        if show_codes and 0 < len(distinct) <= 15 and max(map(len, distinct)) <= 5 and not PERSONAL.search(h):
             line += f" | values {sorted(distinct)}"
         print(line)
 
