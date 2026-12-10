@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Describe extract files WITHOUT showing their data – safe to copy into a chat.
+
+For each file: name, size, delimiter, number of rows, and per column the header plus the
+SHAPE of up to 3 sample values (letters -> A, digits -> 9, other characters kept, max 25 chars),
+the number of distinct values and how many are empty. Columns that look like dates or
+codes with few distinct values (<= 15) also show those values in full, since they are
+codes, not personal data – pass --no-codes to hide them.
+
+Usage:
+  python3 describe_extracts.py <folder> [name filter] [--no-codes]
+  python3 describe_extracts.py ~/Documents/VendorData PC
+"""
+import csv
+import io
+import re
+import sys
+from pathlib import Path
+
+PERSONAL = re.compile(r"name|vorna|nachn|first|last|mail|phone|tel|birth|gbdat|street|stras|address|"
+                      r"addr|iban|bankn|account|acct|ssn|perid|passport|city|ort01|pstlz|postal|zip", re.I)
+
+
+def shape(v):
+    v = str(v).strip()
+    s = re.sub(r"[A-Za-zÀ-ÿ]", "A", v)
+    s = re.sub(r"\d", "9", s)
+    return (s[:25] + "…") if len(s) > 25 else s
+
+
+def read_rows(path):
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    first = text.splitlines()[0] if text else ""
+    delim = max(["\t", ";", ",", "|"], key=first.count)
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    return delim, rows
+
+
+def read_xlsx(path):
+    try:
+        import pandas as pd
+    except ImportError:
+        return None
+    out = {}
+    for sheet, df in pd.read_excel(path, sheet_name=None, dtype=str).items():
+        out[sheet] = [list(df.columns)] + df.fillna("").astype(str).values.tolist()
+    return out
+
+
+def describe(name, rows, delim, show_codes):
+    if not rows:
+        print(f"  (empty)")
+        return
+    hdr, data = rows[0], rows[1:]
+    print(f"  delimiter {repr(delim)} | data rows: {len(data):,} | columns: {len(hdr)}")
+    for i, h in enumerate(hdr):
+        vals = [r[i].strip() if i < len(r) else "" for r in data]
+        filled = [v for v in vals if v]
+        distinct = set(filled)
+        samples = list(dict.fromkeys(shape(v) for v in filled))[:3]
+        line = f"  {i + 1:>3}. {h.strip()[:40]:<40} empty {len(vals) - len(filled):>7,} | distinct {len(distinct):>7,} | shapes {samples}"
+        if show_codes and 0 < len(distinct) <= 15 and not PERSONAL.search(h):
+            line += f" | values {sorted(distinct)}"
+        print(line)
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    show_codes = "--no-codes" not in sys.argv
+    if not args:
+        sys.exit(__doc__)
+    folder = Path(args[0]).expanduser()
+    flt = args[1].lower() if len(args) > 1 else ""
+    files = sorted(p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")
+                   and flt in p.name.lower())
+    print(f"Folder: {folder}  ({len(files)} files{', filter ' + repr(flt) if flt else ''})\n")
+    for p in files:
+        print(f"== {p.name}  ({p.stat().st_size / 1024:,.0f} KB)")
+        if p.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+            sheets = read_xlsx(p)
+            if sheets is None:
+                print("  (pandas not available – save as tab-delimited text instead)")
+                continue
+            for sh, rows in sheets.items():
+                print(f"  sheet '{sh}'")
+                describe(p.name, rows, "xlsx", show_codes)
+        else:
+            try:
+                delim, rows = read_rows(p)
+            except Exception as e:                                   # noqa: BLE001
+                print(f"  could not read: {e}")
+                continue
+            describe(p.name, rows, delim, show_codes)
+        print()
+
+
+if __name__ == "__main__":
+    main()
