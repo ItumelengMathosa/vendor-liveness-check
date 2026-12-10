@@ -46,7 +46,7 @@ v21 (30 Nov 2026), from the US07 incident findings:
   - wording: 'deliberate mapping' -> 'expected' (placeholder NONL / company code not in E1P)
 
 v27 (8 Dec 2026): 'Active in scope' lists ALL active live employees with a 'Requirement group' column
-     (Main – other EE groups / Known – EE group 1, 2 / Excluded – EE group 9, company code SLB8 / Skipped – IS) and a
+     (Main – other EE groups / Known – EE group 1, 2 / Excluded – EE group 9, controlling area SLB8 / Skipped – IS) and a
      'How to filter' box; excluded employees are flagged instead of dropped (results unchanged). Dashboard:
      requirement-group overview + missing vendors by EE group; all other sections count the Main group only.
 v26 (8 Dec 2026): new sheet 'Address H1P vs E1P' (IT0006 valid today per subtype, H1P vs E1P PA0006 files;
@@ -62,6 +62,7 @@ v24 (8 Dec 2026):
     per missing vendor, with Issue group / Specific issue); hidden 'Error Mapping', 'Notes & Method', 'chart_data'.
     Dashboard counts are formulas on the detail tab, so re-classifying a row there updates the Dashboard.
   - read_table checks empty / repeated-heading rows column by column (v23 needed > 2 GB for a 186k x 78 LFB1)
+v28b (10 Dec 2026): SLB8 is the CONTROLLING AREA (PA0001-KOKRS, SE16 heading 'COAr') – exclusion fixed.
 v28 (9 Dec 2026): new sheet 'Categories explained' (every status / cause: meaning, how the script decided it
      from which extract, what to do). SLB8 is a COMPANY CODE (PA0001-BUKRS), not a cost centre; KOSTL no longer needed.
 v23 (7 Dec 2026): employees in cost centre SLB8 or employee group 9 (H1P PA0001 record valid today) are
@@ -162,14 +163,14 @@ LIVE_COLUMN = "Live ITT"      # which liveness column decides "in scope"
 VENDOR_PREFIX = "EV"          # employee vendors look like EV80019146 (older ones: E02276483)
 VENDOR_RX = r"^EV0*(\d+)$"        # v21: only EV + PERNR. Old E + 8 digits = E + GIN (PA0709), NOT a PERNR
 # v23: H1P employees left out of every check (PA0001 record valid today)
-EXCLUDE_BUKRS = {"SLB8"}      # company code(s) – v28 (was cost centre in v23–v27)
+EXCLUDE_KOKRS = {"SLB8"}      # controlling area(s) – v28b (v23–v27: cost centre, v28: company code – both matched nobody)
 EXCLUDE_PERSG = {"9"}         # employee group(s)
 # v27: employee groups whose missing vendors are known and handled separately (People Connect rule M0240 lets
 # them save without a Current Mailing / Business address). People Connect codes – confirm in H1P T501T.
 KNOWN_PERSG = {"1": "International Mobile", "2": "Intl Commuter"}
 REQ_MAIN = "Main – other EE groups"
 REQ_KNOWN = "Known – EE group 1 / 2 (handled separately)"
-REQ_EXCL = "Excluded – EE group 9 / company code SLB8"
+REQ_EXCL = "Excluded – EE group 9 / controlling area SLB8"
 REQ_IS = "Skipped – IS PERNR (BMHR/BM51)"
 BANK_SUBTY = "2"              # IT0009 subtype RPRAPA00 uses (variant p_subty9, default 2 = travel expenses)   # PERNR from the vendor number: EV<pernr> or E<pernr>
 TODAY = pd.Timestamp(date.today())
@@ -191,6 +192,7 @@ ALIASES = {
     "emftx":   ["emftx", "payee", "payee name", "payee text", "payee's name"],                  # v24
     "bkref":   ["bkref", "reference", "bank reference", "reference specs", "ref. specs", "reference details"],  # v24
     "stras":   ["stras", "street", "street and house no.", "street/house no.", "house no./street", "street and house number"],  # v26
+    "kokrs":   ["kokrs", "coar", "co area", "co. area", "controlling area", "contr. area", "ctrl area"],   # v28b
     "kostl":   ["kostl", "cost center", "cost centre", "cost ctr", "costcenter", "cost cntr", "cctr"],   # v23
     # columns of the team's error list
     "empid":   ["employee id", "emp id", "employeeid", "gin", "person id"],
@@ -599,9 +601,9 @@ CATEGORIES = [
     ("Known – EE group 1 / 2", "Requirement group",
      "International Mobile (1) and Intl Commuter (2). People Connect does not force an address for them (rule M0240), "
      "so missing vendors are expected and handled separately.", "H1P PA0001-PERSG = 1 or 2.", "Shown for reference only."),
-    ("Excluded – EE group 9 / company code SLB8", "Requirement group",
-     "Employees who don't need an employee vendor (External/Contract, or company code SLB8).",
-     "H1P PA0001-PERSG = 9, or H1P PA0001-BUKRS = SLB8 (record valid today).", "None – left out of all stats."),
+    ("Excluded – EE group 9 / controlling area SLB8", "Requirement group",
+     "Employees who don't need an employee vendor (External/Contract, or controlling area SLB8).",
+     "H1P PA0001-PERSG = 9, or H1P PA0001-KOKRS (controlling area) = SLB8 (record valid today).", "None – left out of all stats."),
     ("Skipped – IS PERNR", "Requirement group",
      "International-staff PERNR (company codes BMHR/BM51). The person's local PERNR carries the vendor.",
      "H1P PA0001-BUKRS is an IS company code.", "None – see 'IS PERNRs (skipped)'."),
@@ -818,7 +820,7 @@ def write_dashboard(xw, active_scope):
     ws.row_dimensions[2].height = 24.6
     put("B3", f"Run {TODAY:%d.%m.%Y} - live ITT company codes, active employees. Section A covers every group; "
               f"the cards and sections B and 1-7 count the main group only (EE groups other than "
-              f"{', '.join(sorted(KNOWN_PERSG))}; EE group 9, company code SLB8 and IS PERNRs left out). "
+              f"{', '.join(sorted(KNOWN_PERSG))}; EE group 9, controlling area SLB8 and IS PERNRs left out). "
               f"Exact population and all filters: sheet 'Summary', columns E-I."
               + ("" if team_data else " No team SM35 findings in this run, so every missing vendor shows as "
                                        "'Not attempted'."), 9, color=MUTED)
@@ -1279,22 +1281,29 @@ def run(folder: Path):
     else:
         emp = emp.drop_duplicates("PERNR", keep="last")
     emp = emp[emp["PERNR"] != ""]
-    # v28: leave out company code SLB8 and employee group 9 (H1P PA0001 record valid today)
+    # v28: leave out controlling area SLB8 and employee group 9 (H1P PA0001 record valid today)
     c_persg = pick(p1, "PERSG", required=False, aliases=ORG_ALIASES["PERSG"])
     if c_persg is None:
         sys.exit("ERROR: H1P PA0001 extract needs the Employee Group (PERSG) column "
                  "to exclude employee group %s. Columns in file: %s"
                  % ("/".join(sorted(EXCLUDE_PERSG)), list(p1.columns)))
-    _k = emp["CoCd"].astype(str).str.strip().str.upper()
+    # v28b: SLB8 is the CONTROLLING AREA (PA0001-KOKRS, SE16 heading 'COAr') – no company code is called SLB8
+    c_kokrs = pick(p1, "kokrs", required=False)
+    if c_kokrs is None:
+        print("WARNING: H1P PA0001 has no Controlling Area (KOKRS / 'COAr') column – controlling area "
+              f"{'/'.join(sorted(EXCLUDE_KOKRS))} NOT excluded")
+        _k = pd.Series("", index=emp.index)
+    else:
+        _k = p1.loc[emp.index, c_kokrs].astype(str).str.strip().str.upper()
     _g = p1.loc[emp.index, c_persg].astype(str).str.strip().str.upper()
     _why = pd.Series("", index=emp.index)
-    _why[_k.isin(EXCLUDE_BUKRS)] = "company code " + _k
+    _why[_k.isin(EXCLUDE_KOKRS)] = "controlling area " + _k
     _why[_g.isin(EXCLUDE_PERSG)] = (_why + ", ").where(_why != "", "") + "employee group " + _g
-    _why = _why.where(_k.isin(EXCLUDE_BUKRS) | _g.isin(EXCLUDE_PERSG), "")
+    _why = _why.where(_k.isin(EXCLUDE_KOKRS) | _g.isin(EXCLUDE_PERSG), "")
     EXCLUDED = dict(zip(emp.loc[_why != "", "PERNR"], _why[_why != ""]))
-    n_ex_k, n_ex_g = int(_k.isin(EXCLUDE_BUKRS).sum()), int(_g.isin(EXCLUDE_PERSG).sum())
+    n_ex_k, n_ex_g = int(_k.isin(EXCLUDE_KOKRS).sum()), int(_g.isin(EXCLUDE_PERSG).sum())
     emp["Excluded"] = _why.values                                       # v27: flagged here, split off later
-    PROG.note(f"Excluded {len(EXCLUDED):,} employees (company code {'/'.join(sorted(EXCLUDE_BUKRS))}: {n_ex_k:,}, "
+    PROG.note(f"Excluded {len(EXCLUDED):,} employees (controlling area {'/'.join(sorted(EXCLUDE_KOKRS))}: {n_ex_k:,}, "
               f"employee group {'/'.join(sorted(EXCLUDE_PERSG))}: {n_ex_g:,})")
 
     def cocd_today(path, label):
@@ -1525,7 +1534,7 @@ def run(folder: Path):
             return future_txt(addr_future[p]) if p in addr_future else "NO"
         return "Yes, but city empty" if p in city_missing else "Yes"
 
-    # v27: excluded employees (company code SLB8 / EE group 9) leave the analysis here but stay on the full list
+    # v27: excluded employees (controlling area SLB8 / EE group 9) leave the analysis here but stay on the full list
     emp_all = emp.copy()
     emp = emp[emp["Excluded"] == ""].copy()
 
@@ -2308,7 +2317,7 @@ def run(folder: Path):
     _ac = _lv[_lv["Status"] == "Active"] if f_pa0 else _lv
     _ex = _ac[_ac["Excluded"] != ""]
     _ex9 = int(_ex["Excluded"].str.contains("employee group").sum())
-    _exc = int(_ex["Excluded"].str.contains("company code").sum())
+    _exc = int(_ex["Excluded"].str.contains("controlling area").sum())
     _rest = _ac[_ac["Excluded"] == ""]
     _is = _rest[_rest["IS"]]
     _rest = _rest[~_rest["IS"]]
@@ -2324,9 +2333,9 @@ def run(folder: Path):
          len(_pa) - len(_lv)),
         ("3", "…and active", "H1P PA0000 employment status 3 (active) today" if f_pa0 else "NOT APPLIED – no PA0000 file",
          len(_ac), len(_lv) - len(_ac)),
-        ("4", f"…not EE group {'/'.join(sorted(EXCLUDE_PERSG))} and not company code {'/'.join(sorted(EXCLUDE_BUKRS))}",
-         f"H1P PA0001-PERSG = {'/'.join(sorted(EXCLUDE_PERSG))} ({_ex9:,}) or PA0001-BUKRS = "
-         f"{'/'.join(sorted(EXCLUDE_BUKRS))} ({_exc:,}) removed – they don't need an employee vendor",
+        ("4", f"…not EE group {'/'.join(sorted(EXCLUDE_PERSG))} and not controlling area {'/'.join(sorted(EXCLUDE_KOKRS))}",
+         f"H1P PA0001-PERSG = {'/'.join(sorted(EXCLUDE_PERSG))} ({_ex9:,}) or PA0001-KOKRS = "
+         f"{'/'.join(sorted(EXCLUDE_KOKRS))} ({_exc:,}) removed – they don't need an employee vendor",
          len(_ac) - len(_ex), len(_ex)),
         ("5", "…not an IS PERNR", "Company code BMHR/BM51 removed – the person's local PERNR carries the vendor",
          len(_ac) - len(_ex) - len(_is), len(_is)),
@@ -2343,8 +2352,8 @@ def run(folder: Path):
         ("Active employees only (PA0000 status 3)", "Applied" if f_pa0 else "Not applied (no PA0000 file)",
          "The 'At risk' sheet also lists leavers, as cause 0, so it is larger than the main population."),
         (f"Exclude employee group {'/'.join(sorted(EXCLUDE_PERSG))} (External/Contract)", "Applied", "Agreed: no employee vendor needed."),
-        (f"Exclude company code {'/'.join(sorted(EXCLUDE_BUKRS))}", "Applied",
-         "Agreed: no employee vendor needed. (v23–v27 treated SLB8 as a cost centre, so nobody was excluded for it.)"),
+        (f"Exclude controlling area {'/'.join(sorted(EXCLUDE_KOKRS))}", "Applied",
+         "Agreed: no employee vendor needed. SLB8 is a controlling area (PA0001-KOKRS); earlier versions looked for it as a cost centre / company code and excluded nobody."),
         ("Skip IS PERNRs (company codes BMHR/BM51)", "Applied", "The local PERNR carries the vendor."),
         (f"EE groups {' / '.join(sorted(KNOWN_PERSG))} (International Mobile / Intl Commuter)", "Shown separately",
          "Not in the main numbers; visible in section A and on 'Active in scope' (Requirement group 'Known')."),
@@ -2366,8 +2375,8 @@ def run(folder: Path):
         ("Company codes in liveness table", len(known_cocd)),
         (f"…of which {LIVE_COLUMN}", len(live_set)),
         ("Vendor/company-code rows (LFB1)", len(ven)),
-        ("Employees EXCLUDED (company code %s / employee group %s)" % ("/".join(sorted(EXCLUDE_BUKRS)), "/".join(sorted(EXCLUDE_PERSG))),
-         f"{len(EXCLUDED)} (company code: {n_ex_k}, employee group: {n_ex_g})"),
+        ("Employees EXCLUDED (controlling area %s / employee group %s)" % ("/".join(sorted(EXCLUDE_KOKRS)), "/".join(sorted(EXCLUDE_PERSG))),
+         f"{len(EXCLUDED)} (controlling area: {n_ex_k}, employee group: {n_ex_g})"),
         ("Employees with PA0001 valid today", len(emp)),
         ("…of which leavers / not active (PA0000)", int((~emp["Status"].isin(["Active"])).sum()) if f_pa0 else "n/a (no pa0000 file)"),
         (f"Employees in a {LIVE_COLUMN} rule (all statuses)", int((emp["Live"] == "Yes").sum())),
@@ -2505,7 +2514,7 @@ def run(folder: Path):
                   [(a, b, c) for a, b, c in POP_OPTIONS],
                   intro=("Which filters are applied?", "Every filter that has been discussed for this population, "
                                                        "and whether this run applies it. Change the constants at the "
-                                                       "top of the script (EXCLUDE_PERSG, EXCLUDE_BUKRS, KNOWN_PERSG) "
+                                                       "top of the script (EXCLUDE_PERSG, EXCLUDE_KOKRS, KNOWN_PERSG) "
                                                        "to change them."))
         for _c, _w in (("E", 8), ("F", 55), ("G", 60), ("H", 16), ("I", 18)):
             _ws.column_dimensions[_c].width = _w
@@ -2683,7 +2692,7 @@ def run(folder: Path):
                               "for the PERNR, then resend after checking with the team."),
             ], steps=[
                 ("H1P PA0006 / E1P PA0006", "Record valid today per PERNR + subtype in each system."),
-                ("Exclusions", "Company code SLB8 / employee group 9 removed (as everywhere)."),
+                ("Exclusions", "Controlling area SLB8 / employee group 9 removed (as everywhere)."),
                 ("Compare", "Country, region, postal code, city, street – whichever columns are in both files."),
             ])
         if len(bank_cmp):                                                                     # v24
@@ -2703,7 +2712,7 @@ def run(folder: Path):
                               "checking with the team. Different vendor bank data follows after the next RPRAPA00 run."),
             ], steps=[
                 ("H1P PA0009 / E1P PA0009", "Record valid today per PERNR + subtype in each system."),
-                ("Exclusions", "Company code SLB8 / employee group 9 removed (as everywhere)."),
+                ("Exclusions", "Controlling area SLB8 / employee group 9 removed (as everywhere)."),
                 ("Compare", "Bank country, bank key, account number, payment method, payee and reference – whichever "
                             "columns are in both files."),
             ])

@@ -44,9 +44,15 @@ def read_rows(path):
             continue
     first = text.splitlines()[0] if text else ""
     delim = max(["\t", ";", ",", "|"], key=first.count)
-    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    csv.field_size_limit(sys.maxsize)
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim, quoting=csv.QUOTE_NONE))
     rows = [r for r in rows if any(c.strip() for c in r)]
-    return delim, rows
+    # SAP list exports: a date / title line above the real header – use the fullest of the top 15 rows
+    top = rows[:15]
+    best = max(range(len(top)), key=lambda i: (sum(1 for c in top[i] if c.strip()), -i)) if top else 0
+    if best:
+        print(f"  skipped {best} title row(s) above the header")
+    return delim, rows[best:]
 
 
 def read_xlsx(path):
