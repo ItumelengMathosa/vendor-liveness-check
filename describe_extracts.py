@@ -59,7 +59,16 @@ def describe(name, rows, delim, show_codes):
         print(f"  (empty)")
         return
     hdr, data = rows[0], rows[1:]
-    print(f"  delimiter {repr(delim)} | data rows: {len(data):,} | columns: {len(hdr)}")
+    print(f"  delimiter {repr(delim)} | data rows: {len(data):,} | header columns: {len(hdr)}")
+    from collections import Counter
+    widths = Counter(len(r) for r in data)
+    print(f"  fields per data row: {dict(widths.most_common(6))}"
+          + ("   <-- data rows do NOT match the header" if set(widths) != {len(hdr)} else ""))
+    dup = [h for h, n in Counter(h.strip() for h in hdr).items() if n > 1]
+    if dup:
+        print(f"  repeated header names: {dup}")
+    ncol = max([len(hdr)] + list(widths))
+    hdr = hdr + [f"(no header – field {j + 1})" for j in range(len(hdr), ncol)]
     for i, h in enumerate(hdr):
         vals = [r[i].strip() if i < len(r) else "" for r in data]
         filled = [v for v in vals if v]
