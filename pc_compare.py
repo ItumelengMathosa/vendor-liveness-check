@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""People Connect -> H1P -> E1P comparison (one row per PC person + company code).
+
+Each PC person is counted ONCE, at the first place the chain breaks:
+  1  Not in H1P at all            PC Person Id has no PERNR in H1P PA0709       -> replication (BIB), not a vendor issue
+  2  No current H1P assignment     PERNR(s) exist but no PA0001 record valid today
+  3  Company code differs          no PERNR of the person has the PC company code in H1P PA0001 today
+  4  EE group differs              PC employee group <> H1P PA0001-PERSG (same company code)
+  5  Expense bank: not in H1P      PC has an EXPENSES payment record, H1P has no IT0009 subtype 2 valid today
+  6  Expense bank: different       account / bank key / IBAN / bank country / payee differ (values masked)
+  7  No expense bank in PC         PC has no EXPENSES payment record -> source data gap (cause 6b later)
+  OK Same                          PC and H1P agree
+An extra column says whether E1P IT0009 subtype 2 matches H1P (if an E1P PA0009 file is in the folder).
+
+Population (same rules as vendor_check_v28): PC employee group 9 (External/Contract) and H1P controlling
+area SLB8 are flagged 'Excluded' and left out of the counts; EE groups 1/2 are flagged 'Known'.
+
+Files (in the folder): the PC export (name contains 'bankrecon' or 'pc_', or pass --pc <file>),
+H1P_PA0709, H1P_PA0001, H1P_PA0009 (and optionally E1P_PA0009). No account number, IBAN or name is
+written out: only 'same / differs', and for differences the last 4 characters + length.
+
+Run:  python3 pc_compare.py ~/Documents/VendorData [--pc <file name>]
+Out:  PC_vs_H1P_<date>.xlsx in the same folder.
+"""
+import re
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+import vendor_check_v28 as V
+
+TODAY = V.TODAY
+EXPENSE_PAY_TYPE = "EXPENSES"     # PC Standard Pay Type that feeds IT0009 subtype 2 (travel expenses)
+H1P_SUBTY = "2"
+EXCL_PC_EEG = {"9"}
+KNOWN_EEG = set(V.KNOWN_PERSG)
+V.ALIASES.setdefault("iban", ["iban", "iban number"])
+
+# PC columns (exact headings of the PC report), with fall-backs
+PC_COLS = {
+    "gin": ["Person Id", "Person ID", "personIdExternal"],
+    "cocd": ["Company (Company Code ID)", "Company"],
+    "eeg": ["Employee Group (externalCode)"],
+    "paytype": ["Standard Pay Type"],
+    "begda": ["effectiveStartDate"],
+    "endda": ["effectiveEndDate"],
+    "bankn": ["Account Number"],
+    "bankl": ["Routing Number", "Bank (externalCode)"],
+    "bankl2": ["Bank (externalCode)"],
+    "iban": ["iban", "IBAN"],
+    "banks": ["bankCountry (code)"],
+    "emftx": ["Payee Name"],
+    "worker": ["worker"],
+}
+
+ISO3_TO_2 = dict(p.split(":") for p in (
+    "AFG:AF ALB:AL DZA:DZ AND:AD AGO:AO ARG:AR ARM:AM AUS:AU AUT:AT AZE:AZ BHS:BS BHR:BH BGD:BD BRB:BB BLR:BY "
+    "BEL:BE BLZ:BZ BEN:BJ BTN:BT BOL:BO BIH:BA BWA:BW BRA:BR BRN:BN BGR:BG BFA:BF BDI:BI KHM:KH CMR:CM CAN:CA "
+    "CPV:CV CAF:CF TCD:TD CHL:CL CHN:CN COL:CO COM:KM COG:CG COD:CD CRI:CR CIV:CI HRV:HR CUB:CU CYP:CY CZE:CZ "
+    "DNK:DK DJI:DJ DOM:DO ECU:EC EGY:EG SLV:SV GNQ:GQ ERI:ER EST:EE SWZ:SZ ETH:ET FJI:FJ FIN:FI FRA:FR GAB:GA "
+    "GMB:GM GEO:GE DEU:DE GHA:GH GRC:GR GTM:GT GIN:GN GNB:GW GUY:GY HTI:HT HND:HN HKG:HK HUN:HU ISL:IS IND:IN "
+    "IDN:ID IRN:IR IRQ:IQ IRL:IE ISR:IL ITA:IT JAM:JM JPN:JP JOR:JO KAZ:KZ KEN:KE KWT:KW KGZ:KG LAO:LA LVA:LV "
+    "LBN:LB LSO:LS LBR:LR LBY:LY LIE:LI LTU:LT LUX:LU MAC:MO MDG:MG MWI:MW MYS:MY MDV:MV MLI:ML MLT:MT MRT:MR "
+    "MUS:MU MEX:MX MDA:MD MCO:MC MNG:MN MNE:ME MAR:MA MOZ:MZ MMR:MM NAM:NA NPL:NP NLD:NL NZL:NZ NIC:NI NER:NE "
+    "NGA:NG MKD:MK NOR:NO OMN:OM PAK:PK PAN:PA PNG:PG PRY:PY PER:PE PHL:PH POL:PL PRT:PT PRI:PR QAT:QA ROU:RO "
+    "RUS:RU RWA:RW SAU:SA SEN:SN SRB:RS SYC:SC SLE:SL SGP:SG SVK:SK SVN:SI SOM:SO ZAF:ZA KOR:KR SSD:SS ESP:ES "
+    "LKA:LK SDN:SD SUR:SR SWE:SE CHE:CH SYR:SY TWN:TW TJK:TJ TZA:TZ THA:TH TGO:TG TTO:TT TUN:TN TUR:TR TKM:TM "
+    "UGA:UG UKR:UA ARE:AE GBR:GB USA:US URY:UY UZB:UZ VEN:VE VNM:VN YEM:YE ZMB:ZM ZWE:ZW BMU:BM CYM:KY GIB:GI "
+    "GRL:GL GUM:GU JEY:JE GGY:GG IMN:IM NCL:NC PYF:PF REU:RE MTQ:MQ GLP:GP GUF:GF PSE:PS XKX:XK TLS:TL SXM:SX "
+    "CUW:CW ABW:AW VGB:VG").split())
+
+
+def col(df, names):
+    low = {str(c).strip().lower(): c for c in df.columns}
+    for n in names:
+        if n.lower() in low:
+            return low[n.lower()]
+    return None
+
+
+def norm(x, key):
+    t = re.sub(r"\s+", " ", str(x).strip().upper())
+    if t in ("", "NAN", "NONE"):
+        return ""
+    if re.fullmatch(r"\d+\.0", t):
+        t = t[:-2]
+    if key in ("bankn", "bankl", "iban"):
+        t = t.replace(" ", "").replace("-", "").lstrip("0")
+    if key == "banks" and len(t) == 3:
+        t = ISO3_TO_2.get(t, t)
+    if key == "emftx":
+        t = re.sub(r"[^A-Z0-9 ]", "", t)
+    return t
+
+
+def mask(v):
+    v = str(v).strip()
+    if v.lower() in ("", "nan"):
+        return ""
+    return ("…" + v[-4:] if len(v) > 4 else "…") + f" ({len(v)})"
+
+
+def read_pc(path):
+    print(f"Reading PC export {path.name} (large Excel files take a few minutes)…", flush=True)
+    raw = pd.read_excel(path, header=None, dtype=str).fillna("")
+    top = raw.head(15)
+    hdr = int(top.apply(lambda r: (r.str.strip() != "").sum(), axis=1).idxmax())
+    df = raw.iloc[hdr + 1:].copy()
+    df.columns = [str(c).strip() for c in raw.iloc[hdr]]
+    print(f"   header on row {hdr + 1}, {len(df):,} data rows, {df.shape[1]} columns")
+    out = {}
+    for k, names in PC_COLS.items():
+        c = col(df, names)
+        out[k] = df[c].astype(str).str.strip() if c else pd.Series("", index=df.index)
+        if c is None and k not in ("bankl2", "worker"):
+            print(f"   WARNING: PC column for '{k}' not found ({names})")
+    pc = pd.DataFrame(out)
+    pc["GIN"] = pc["gin"].map(V.norm_pernr)
+    pc = pc[pc["GIN"] != ""]
+    return pc
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        sys.exit(__doc__)
+    folder = Path(args[0]).expanduser()
+    pc_name = sys.argv[sys.argv.index("--pc") + 1] if "--pc" in sys.argv else None
+    if pc_name:
+        f_pc = folder / pc_name
+    else:
+        hits = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(("~$", "."))
+                and re.search(r"bankrecon|^pc_|people.?connect", p.name, re.I)]
+        if not hits:
+            sys.exit("No PC export found – name it with 'pc_' / 'bankrecon' or pass --pc <file name>")
+        f_pc = max(hits, key=lambda p: p.stat().st_mtime)
+    f709 = V.find_file(folder, "pa0709", True, e1p=False)
+    f1 = V.find_file(folder, "pa0001", True, e1p=False)
+    f9 = V.find_file(folder, "pa0009", False, e1p=False)
+    f9e = V.find_file(folder, "pa0009", False, e1p=True)
+
+    # ---------------- PC
+    pc = read_pc(f_pc)
+    print(f"   PC persons: {pc['GIN'].nunique():,}")
+    # job data per person + company code (EE group may sit on another row of the same person)
+    eeg_of = (pc[pc["eeg"] != ""].groupby(["GIN", "cocd"])["eeg"].agg(lambda x: "/".join(sorted(set(x)))).to_dict())
+    eeg_any = pc[pc["eeg"] != ""].groupby("GIN")["eeg"].agg(lambda x: "/".join(sorted(set(x)))).to_dict()
+    # expense bank record valid today (fall back to the latest one)
+    ex = pc[pc["paytype"].str.upper() == EXPENSE_PAY_TYPE].copy()
+    ex["Begin"], ex["End"] = ex["begda"].map(V.to_date), ex["endda"].map(V.to_date)
+    cur = ex[(ex["Begin"].isna() | (ex["Begin"] <= TODAY)) & (ex["End"].isna() | (ex["End"] >= TODAY))]
+    cur = cur.sort_values("Begin").drop_duplicates(["GIN", "cocd"], keep="last")
+    pc_bank = {(g, c): r for g, c, r in zip(cur["GIN"], cur["cocd"], cur.to_dict("records"))}
+    persons = pc[["GIN", "cocd"]].drop_duplicates()
+    print(f"   PC person + company code combinations: {len(persons):,} | with an EXPENSES bank record valid today: "
+          f"{len(pc_bank):,}")
+
+    # ---------------- H1P
+    p7 = V.read_table(f709)
+    c7p, c7g = V.pick(p7, "pernr"), V.pick(p7, "gin")
+    g = pd.DataFrame({"PERNR": p7[c7p].map(V.norm_pernr), "GIN": p7[c7g].map(V.norm_pernr)})
+    g = g[(g["PERNR"] != "") & (g["GIN"] != "")].drop_duplicates()
+    pernrs_of = g.groupby("GIN")["PERNR"].agg(list).to_dict()
+    p1 = V.read_table(f1)
+    c1p, c1b = V.pick(p1, "pernr"), V.pick(p1, "cocd")
+    c1s, c1e = V.pick(p1, "begda", required=False), V.pick(p1, "endda", required=False)
+    c1g = V.pick(p1, "PERSG", required=False, aliases=V.ORG_ALIASES["PERSG"])
+    c1k = V.pick(p1, "kokrs", required=False)
+    a = pd.DataFrame({"PERNR": p1[c1p].map(V.norm_pernr), "CoCd": p1[c1b].astype(str).str.strip().str.upper(),
+                      "EEG": p1[c1g].astype(str).str.strip() if c1g else "",
+                      "KOKRS": p1[c1k].astype(str).str.strip().str.upper() if c1k else ""})
+    if c1s and c1e:
+        b, e = p1[c1s].map(V.to_date), p1[c1e].map(V.to_date)
+        a = a[(b <= TODAY) & (e >= TODAY)]
+    a = a[a["PERNR"] != ""].drop_duplicates("PERNR", keep="last")
+    asg = {p: (c, eg, k) for p, c, eg, k in zip(a["PERNR"], a["CoCd"], a["EEG"], a["KOKRS"])}
+    wk = set(pc.loc[pc["worker"] != "", "worker"].map(V.norm_pernr)) - {""}
+    if wk:
+        print(f"   check: PC 'worker' values that are H1P PERNRs: {len(wk & set(g['PERNR'])):,} of {len(wk):,} "
+              "(if most match, 'worker' is the PERNR of the employment)")
+
+    def bank_today(path, label):
+        t = V.read_table(path)
+        cp, cs = V.pick(t, "pernr"), V.pick(t, "subty", required=False)
+        cb, ce = V.pick(t, "begda", required=False), V.pick(t, "endda", required=False)
+        cols = {k: V.pick(t, k, required=False) for k in ("banks", "bankl", "bankn", "iban", "emftx")}
+        d = pd.DataFrame({"PERNR": t[cp].map(V.norm_pernr),
+                          "SUBTY": t[cs].astype(str).str.strip().str.lstrip("0").replace("", "0") if cs else H1P_SUBTY})
+        for k, c in cols.items():
+            d[k] = t[c].astype(str) if c else ""
+        if cb and ce:
+            d["Begin"], d["End"] = t[cb].map(V.to_date), t[ce].map(V.to_date)
+            d = d[(d["Begin"] <= TODAY) & (d["End"] >= TODAY)].sort_values("Begin")
+        d = d[(d["SUBTY"] == H1P_SUBTY) & (d["PERNR"] != "")].drop_duplicates("PERNR", keep="last")
+        found = [k for k, c in cols.items() if c]
+        print(f"   {label}: {len(d):,} PERNRs with IT0009 subtype {H1P_SUBTY} valid today; fields: {', '.join(found)}")
+        return {p: r for p, r in zip(d["PERNR"], d.to_dict("records"))}, set(found)
+
+    h9, h9f = bank_today(f9, "H1P PA0009") if f9 else ({}, set())
+    e9, e9f = bank_today(f9e, "E1P PA0009") if f9e else ({}, set())
+    names = {"bankn": "Account number", "bankl": "Bank key", "iban": "IBAN", "banks": "Bank country",
+             "emftx": "Payee"}
+
+    # ---------------- compare
+    rows = []
+    for gin, cocd in persons.itertuples(index=False):
+        pern = pernrs_of.get(gin, [])
+        cur_asg = {p: asg[p] for p in pern if p in asg}
+        same_cc = [p for p, (c, _, _) in cur_asg.items() if c == cocd.upper()]
+        pernr = same_cc[0] if same_cc else (next(iter(cur_asg)) if cur_asg else "")
+        h_cc, h_eeg, h_kokrs = cur_asg.get(pernr, ("", "", ""))
+        pc_eeg = eeg_of.get((gin, cocd), eeg_any.get(gin, ""))
+        pb = pc_bank.get((gin, cocd))
+        hb = h9.get(pernr) if pernr else None
+        diffs, detail = [], ""
+        if not pern:
+            res = "1 Not in H1P at all (replication – BIB)"
+        elif not cur_asg:
+            res = "2 No current H1P assignment (PA0001 valid today)"
+        elif not same_cc:
+            res = "3 Company code differs PC vs H1P"
+        elif pc_eeg and h_eeg and h_eeg not in pc_eeg.split("/"):
+            res = "4 EE group differs PC vs H1P"
+        elif pb is None:
+            res = "7 No expense bank details in PC (source data gap)"
+        elif not f9:
+            res = "– Bank not compared (no H1P PA0009 file)"
+        elif hb is None:
+            res = f"5 Expense bank in PC, no IT0009 subtype {H1P_SUBTY} in H1P"
+        else:
+            for k in ("bankn", "bankl", "iban", "banks", "emftx"):
+                if k not in h9f:
+                    continue
+                pv = pb.get(k, "")
+                if k == "bankl":
+                    pvs = {norm(pb.get("bankl", ""), k), norm(pb.get("bankl2", ""), k)} - {""}
+                    if pvs and norm(hb.get(k, ""), k) not in pvs:
+                        diffs.append(names[k])
+                    continue
+                if norm(pv, k) and norm(pv, k) != norm(hb.get(k, ""), k):
+                    diffs.append(names[k])
+            res = ("6 Expense bank differs: " + ", ".join(diffs)) if diffs else "OK Same"
+            if diffs and "Account number" in diffs:
+                detail = f"PC {mask(pb.get('bankn'))} / H1P {mask(hb.get('bankn'))}"
+        if e9 and pernr and hb is not None:
+            eb = e9.get(pernr)
+            if eb is None:
+                e_res = "Missing in E1P"
+            else:
+                ed = [names[k] for k in ("bankn", "bankl", "iban", "banks", "emftx")
+                      if k in h9f and k in e9f and norm(hb.get(k, ""), k) != norm(eb.get(k, ""), k)]
+                e_res = ("Different: " + ", ".join(ed)) if ed else "Same"
+        else:
+            e_res = "" if not e9 else "n/a"
+        eeg_for_pop = pc_eeg or h_eeg
+        if set(eeg_for_pop.split("/")) & EXCL_PC_EEG or h_kokrs in V.EXCLUDE_KOKRS:
+            grp = "Excluded – EE group 9 / controlling area SLB8"
+        elif set(eeg_for_pop.split("/")) & KNOWN_EEG:
+            grp = "Known – EE group 1 / 2"
+        else:
+            grp = "Main – other EE groups"
+        rows.append({"PC Person Id (GIN)": gin, "Requirement group": grp, "PC company code": cocd,
+                     "PC EE group": pc_eeg, "H1P PERNR(s)": ", ".join(pern),
+                     "H1P PERNR used": pernr, "H1P company code": h_cc, "H1P EE group": h_eeg,
+                     "H1P controlling area": h_kokrs, "Result (first break)": res,
+                     "Account number (masked)": detail, "E1P IT0009 sub 2 vs H1P": e_res})
+    out = pd.DataFrame(rows).sort_values(["Requirement group", "Result (first break)", "PC company code"])
+
+    # ---------------- summary
+    main_ = out[out["Requirement group"] == "Main – other EE groups"]
+    by = (out.groupby(["Result (first break)", "Requirement group"]).size().unstack(fill_value=0)
+          .reset_index())
+    pop = pd.DataFrame([
+        ("Run date", f"{TODAY:%d.%m.%Y}"),
+        ("PC export", f_pc.name),
+        ("PC persons / person + company code rows", f"{out['PC Person Id (GIN)'].nunique():,} / {len(out):,}"),
+        ("Population – main", f"{len(main_):,} rows (EE groups other than 1, 2, 9; H1P controlling area not SLB8)"),
+        ("Population – known (EE group 1/2)", int((out['Requirement group'] == 'Known – EE group 1 / 2').sum())),
+        ("Population – excluded (EE group 9 / SLB8)", int(out['Requirement group'].str.startswith('Excluded').sum())),
+        ("Match key", "PC Person Id = H1P PA0709 GIN (leading zeros ignored)"),
+        ("Bank compared", f"PC Standard Pay Type = {EXPENSE_PAY_TYPE}, record valid today, vs H1P IT0009 subtype "
+                          f"{H1P_SUBTY} valid today. Fields: account number, bank key (PC Routing Number or Bank "
+                          f"external code), IBAN, bank country, payee. Values never shown – only same / differs."),
+        ("Counting rule", "Each row is counted once, at the FIRST break (1 → 7). Results 1–2 are replication "
+                          "(People Connect → H1P), not vendor issues."),
+        ("Files used", ", ".join(p.name for p in (f_pc, f709, f1, f9, f9e) if p)),
+    ], columns=["Item", "Value"])
+    outf = folder / f"PC_vs_H1P_{TODAY:%Y%m%d}.xlsx"
+    with pd.ExcelWriter(outf, engine="openpyxl") as xw:
+        pop.to_excel(xw, sheet_name="Summary", index=False)
+        by.to_excel(xw, sheet_name="Summary", index=False, startrow=len(pop) + 3)
+        out.to_excel(xw, sheet_name="PC vs H1P", index=False)
+        legend = pd.DataFrame([
+            ("1 Not in H1P at all", "PC Person Id has no PERNR in H1P PA0709. Replication (BIB) – fix in the "
+                                    "People Connect → H1P integration, not a vendor issue."),
+            ("2 No current H1P assignment", "PERNR exists but no PA0001 record valid today (hire / transfer not "
+                                            "replicated yet, or ended in H1P)."),
+            ("3 Company code differs", "None of the person's PERNRs has the PC company code in H1P PA0001 today."),
+            ("4 EE group differs", "PC Employee Group <> H1P PA0001-PERSG."),
+            ("5 Expense bank in PC, not in H1P", f"PC has a {EXPENSE_PAY_TYPE} payment record, H1P has no IT0009 "
+                                                  f"subtype {H1P_SUBTY} valid today – no vendor will be created (6b)."),
+            ("6 Expense bank differs", "Listed fields differ between PC and H1P (masked). Usually a PC change not "
+                                       "yet replicated."),
+            ("7 No expense bank details in PC", "Source gap – the employee has no expense bank details in People "
+                                                "Connect, so H1P/E1P can't have them either."),
+            ("OK Same", "PC and H1P agree on all compared fields."),
+            ("E1P IT0009 sub 2 vs H1P", "Next step of the chain: does E1P's copy match H1P (HRMD_A replication)."),
+        ], columns=["Result", "Meaning"])
+        legend.to_excel(xw, sheet_name="Legend", index=False)
+        for ws in xw.book.worksheets:
+            ws.freeze_panes = "A2"
+            for c in ws.columns:
+                ws.column_dimensions[c[0].column_letter].width = 28
+        xw.book["Summary"].column_dimensions["B"].width = 110
+        xw.book["Legend"].column_dimensions["B"].width = 110
+    print("\nResult (first break) – all groups:")
+    print(out["Result (first break)"].value_counts().to_string())
+    print(f"\nDone: {outf}")
+
+
+if __name__ == "__main__":
+    main()
