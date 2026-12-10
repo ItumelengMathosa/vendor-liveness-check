@@ -543,7 +543,7 @@ REASON_OTHER = ("Other", "Other - see Reason For Failure", "To be confirmed")
 CAUSE_RULES = {
     "0": ("Employee not active", "Leaver / not active in H1P", "No action"),
     "1": ("Duplicate / existing vendor", "Vendor blocked / flagged for deletion", "Master Data"),
-    "1a": ("Company code / scope", "Company code not in E1P (finance elsewhere?)", "Config"),
+    "1a": ("Company code / scope", "Company code not in E1P", "Config"),
     "1b": ("Vendor creation setup", "Company code in no RPRAPA00 CREATE variant", "Config"),
     "2": ("HR interface (IDoc/ALE)", "Employee not in E1P HR copy", "Config"),
     "3a": ("Company code / scope", "Vendor exists in the E1P company code (mapping)", "Config"),
@@ -636,7 +636,7 @@ CATEGORIES = [
      "E1P LFB1-SPERR / LOEVM.", "VMD."),
     ("1a Company code does not exist in E1P", "Cause",
      "The company code isn't set up in E1P at all, so E1P can never hold a vendor for it.",
-     "Company code not in E1P T001 extract.", "Scope question: which finance system does ITT post to for it?"),
+     "Company code not in E1P T001 extract.", "Confirm whether the company code is in scope for E1P employee vendors."),
     ("1b Company code not in any RPRAPA00 CREATE variant", "Cause",
      "E1P knows the company code, but no vendor-creation run covers it, so vendors are never created.",
      "Company code not in any EE_INI_WF_* variant (RPRAPA00 variant extract, fields company code / CREA_CC).",
@@ -1797,7 +1797,7 @@ def run(folder: Path):
         if r["_flag"]:
             return "1 Vendor blocked / flagged for deletion"
         if e1p_cocds and r["Company code"] not in e1p_cocds:
-            return "1a Company code does not exist in E1P (finance elsewhere?)"
+            return "1a Company code does not exist in E1P"
         if create_cocds and r["Company code"] not in create_cocds:
             return "1b Company code not in any RPRAPA00 CREATE variant – vendors are never created"
         e1 = r["E1P PA0001 vs H1P"]
@@ -2485,7 +2485,7 @@ def run(folder: Path):
         add_block(xw.sheets["At risk"], len(at_risk.columns) + 2, nxt, ["Cause (checked in this order)", "Meaning"], [
             ("0", "Leaver / not active in H1P – probably no action"),
             ("1", "Vendor exists but is blocked or marked for deletion"),
-            ("1a", "Company code does not exist in E1P (T001) – finance elsewhere?"),
+            ("1a", "Company code does not exist in E1P (T001)"),
             ("1b", "Company code is in no RPRAPA00 CREATE variant – vendors are never created"),
             ("2", "Employee not in E1P's HR copy (IDoc/ALE)"),
             ("3a / 3b", "E1P has another company code – vendor exists there (3a) / not there either (3b). Either "
