@@ -8,7 +8,9 @@ values, each <= 5 characters, e.g. employee group, company code, status) also sh
 values in full, since they are codes, not personal data – pass --no-codes to hide them.
 
 Usage:
-  python3 describe_extracts.py <folder> [name filter] [--no-codes]
+  python3 describe_extracts.py <folder> [name filter] [--no-codes] [--labels]
+  --labels: also show the values of code / label columns (type, group, method, country, currency,
+            status) with at most 15 distinct values – never names, accounts, IBANs or card numbers.
   python3 describe_extracts.py ~/Documents/VendorData PC
 """
 import csv
@@ -17,8 +19,12 @@ import re
 import sys
 from pathlib import Path
 
+LABELS = re.compile(r"label|externalname|externalcode|type|method|group|country|currency|status|class", re.I)
 PERSONAL = re.compile(r"name|vorna|nachn|first|last|mail|phone|tel|birth|gbdat|street|stras|address|"
                       r"addr|iban|bankn|account|acct|ssn|perid|passport|city|ort01|pstlz|postal|zip", re.I)
+
+
+LABELS_ON = False
 
 
 def shape(v):
@@ -84,12 +90,17 @@ def describe(name, rows, delim, show_codes):
         line = f"  {i + 1:>3}. {h.strip()[:40]:<40} empty {len(vals) - len(filled):>7,} | distinct {len(distinct):>7,} | shapes {samples}"
         if show_codes and 0 < len(distinct) <= 15 and max(map(len, distinct)) <= 5 and not PERSONAL.search(h):
             line += f" | values {sorted(distinct)}"
+        elif LABELS_ON and 0 < len(distinct) <= 15 and LABELS.search(h) and not re.search(
+                r"first name|last name|payee|account|iban|card|worker", h, re.I):
+            line += f" | values {sorted(v[:60] for v in distinct)}"
         print(line)
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     show_codes = "--no-codes" not in sys.argv
+    global LABELS_ON
+    LABELS_ON = "--labels" in sys.argv
     if not args:
         sys.exit(__doc__)
     folder = Path(args[0]).expanduser()
