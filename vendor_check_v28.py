@@ -302,6 +302,18 @@ def add_block(ws, col, row, headers, rows, intro=None):
         LEGEND_COLS.setdefault(ws.title, {})[col + j] = 45
     return row + len(rows) + 2
 
+def _field_diff_counts(results, label):
+    """v28d: from results like 'Different: City, Street' count how many records differ in each field."""
+    from collections import Counter
+    c = Counter()
+    for r in results:
+        if isinstance(r, str) and r.startswith("Different:"):
+            for f in r.split(":", 1)[1].split(","):
+                if f.strip():
+                    c[f.strip()] += 1
+    return [(f"{label}: {k}", v) for k, v in c.most_common()]
+
+
 def fast_records(df):
     """v29: same as df.to_dict('records') (column values as Python objects), built column-wise – much faster."""
     cols = list(df.columns)
@@ -1746,7 +1758,11 @@ def run(folder: Path):
             bank_cmp_info = [("Fields compared", ", ".join(names[k] for k in keys) or "none"),
                              ("Subtypes compared (present in E1P file)", ", ".join("subtype " + x for x in sorted(e_subs)) or "none"),
                              ("Subtypes only in H1P file (not compared – not in E1P at all)", ", ".join("subtype " + x for x in skipped) or "none"),
-                             *[(f"   active: {k}", int(v)) for k, v in res_short.value_counts().items()]]
+                             *[(f"   active: {k}", int(v)) for k, v in res_short.value_counts().items()],
+                             # v28d: same counts per subtype, and how often each field differs
+                             *[(f"   active, subtype {k}", int(v)) for k, v in
+                               (act["Subtype"] + " – " + res_short).value_counts().sort_index().items()],
+                             *_field_diff_counts(act["Result"], "   active, differing field")]
         print("Bank H1P vs E1P: " + " | ".join(f"{k}: {v}" for k, v in bank_cmp_info))
     else:
         print("Bank H1P vs E1P: skipped – needs both an H1P PA0009 file and an E1P PA0009 file (name with 'e1p')")
@@ -1834,7 +1850,8 @@ def run(folder: Path):
                              ("Subtypes compared (present in E1P file)", ", ".join("subtype " + x for x in sorted(e6_subs)) or "none"),
                              ("Subtypes only in H1P file (not compared – not in E1P at all)",
                               ", ".join("subtype " + x for x in sorted(h6_subs - e6_subs)) or "none"),
-                             *[(f"   active, subtype {k}", int(v)) for k, v in short6.value_counts().sort_index().items()]]
+                             *[(f"   active, subtype {k}", int(v)) for k, v in short6.value_counts().sort_index().items()],
+                             *_field_diff_counts(act6["Result"], "   active, differing field")]
         print("Address H1P vs E1P: " + " | ".join(f"{k}: {v}" for k, v in addr_cmp_info))
     else:
         print("Address H1P vs E1P: skipped – needs both an H1P PA0006 file and an E1P PA0006 file (name with 'e1p')")

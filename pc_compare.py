@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """People Connect -> H1P -> E1P comparison (one row per PC person + company code).
 
-Each PC person is counted ONCE, at the first place the chain breaks:
-  1  Not in H1P at all            PC Person Id has no PERNR in H1P PA0709       -> replication (BIB), not a vendor issue
+Each PC person is counted ONCE, at the first place the chain breaks
+(match: PC 'worker' = H1P PERNR; PC 'Person Id' is PC's own number, tried as GIN only as a fall-back):
+  1  Not in H1P                    the PC worker ID is not an H1P PERNR            -> replication (BIB), not a vendor issue
+  1x Can't be linked               no worker ID on the person's PC rows            -> not a finding (export limitation)
   2  No current H1P assignment     PERNR(s) exist but no PA0001 record valid today
   3  Company code differs          no PERNR of the person has the PC company code in H1P PA0001 today
   4  EE group differs              PC employee group <> H1P PA0001-PERSG (same company code)
@@ -207,7 +209,17 @@ def main():
         a = a[(b <= TODAY) & (e >= TODAY)]
     a = a[a["PERNR"] != ""].drop_duplicates("PERNR", keep="last")
     asg = {p: (c, eg, k) for p, c, eg, k in zip(a["PERNR"], a["CoCd"], a["EEG"], a["KOKRS"])}
-    wk = set(pc.loc[pc["worker"] != "", "worker"].map(V.norm_pernr)) - {""}
+    # v2: People Connect 'Person Id' is NOT the GIN; 'worker' is the PERNR of the employment (checked on real data:
+    # most worker values are H1P PERNRs). Link each PC person to H1P through the worker IDs on its own rows.
+    pc["W"] = pc["worker"].map(V.norm_pernr)
+    h1p_pernrs = set(g["PERNR"]) | set(asg)
+    wrows = pc[pc["W"].isin(h1p_pernrs)]
+    worker_of = {}
+    for gn, w in zip(wrows["GIN"].tolist(), wrows["W"].tolist()):
+        worker_of.setdefault(gn, set()).add(w)
+    any_worker = set(pc.loc[pc["W"] != "", "GIN"])
+    gin_of_pernr = dict(zip(g["PERNR"], g["GIN"]))
+    wk = set(pc.loc[pc["W"] != "", "W"])
     if wk:
         print(f"   check: PC 'worker' values that are H1P PERNRs: {len(wk & set(g['PERNR'])):,} of {len(wk):,} "
               "(if most match, 'worker' is the PERNR of the employment)")
@@ -237,7 +249,9 @@ def main():
     # ---------------- compare
     rows = []
     for gin, cocd in persons.itertuples(index=False):
-        pern = pernrs_of.get(gin, [])
+        wp = sorted(worker_of.get(gin, ()))
+        pern = wp or pernrs_of.get(gin, [])
+        how = "PC worker = H1P PERNR" if wp else ("PC Person Id = H1P GIN" if pern else "")
         cur_asg = {p: asg[p] for p in pern if p in asg}
         same_cc = [p for p, (c, _, _) in cur_asg.items() if c == cocd.upper()]
         pernr = same_cc[0] if same_cc else (next(iter(cur_asg)) if cur_asg else "")
@@ -246,8 +260,10 @@ def main():
         pb = pc_bank.get((gin, cocd))
         hb = h9.get(pernr) if pernr else None
         diffs, detail = [], ""
-        if not pern:
-            res = "1 Not in H1P at all (replication – BIB)"
+        if not pern and gin in any_worker:
+            res = "1 Not in H1P – PC worker ID is not an H1P PERNR (replication – BIB)"
+        elif not pern:
+            res = "1x Can't be linked – no worker ID on the PC rows (no payment info in the export)"
         elif not cur_asg:
             res = "2 No current H1P assignment (PA0001 valid today)"
         elif not same_cc:
@@ -292,7 +308,8 @@ def main():
             grp = "Known – EE group 1 / 2"
         else:
             grp = "Main – other EE groups"
-        rows.append({"PC Person Id (GIN)": gin, "Requirement group": grp, "PC company code": cocd,
+        rows.append({"PC Person Id": gin, "Matched via": how,
+                     "H1P GIN": gin_of_pernr.get(pernr, "") if pernr else "", "Requirement group": grp, "PC company code": cocd,
                      "PC EE group": pc_eeg, "H1P PERNR(s)": ", ".join(pern),
                      "H1P PERNR used": pernr, "H1P company code": h_cc, "H1P EE group": h_eeg,
                      "H1P controlling area": h_kokrs, "Result (first break)": res,
@@ -306,11 +323,12 @@ def main():
     pop = pd.DataFrame([
         ("Run date", f"{TODAY:%d.%m.%Y}"),
         ("PC export", f_pc.name),
-        ("PC persons / person + company code rows", f"{out['PC Person Id (GIN)'].nunique():,} / {len(out):,}"),
+        ("PC persons / person + company code rows", f"{out['PC Person Id'].nunique():,} / {len(out):,}"),
         ("Population – main", f"{len(main_):,} rows (EE groups other than 1, 2, 9; H1P controlling area not SLB8)"),
         ("Population – known (EE group 1/2)", int((out['Requirement group'] == 'Known – EE group 1 / 2').sum())),
         ("Population – excluded (EE group 9 / SLB8)", int(out['Requirement group'].str.startswith('Excluded').sum())),
-        ("Match key", "PC Person Id = H1P PA0709 GIN (leading zeros ignored)"),
+        ("Match key", "PC worker ID = H1P PERNR (a person's PERNRs come from the worker IDs on their PC rows); "
+                      "if a person has no worker ID, PC Person Id = H1P PA0709 GIN is tried. Neither: result 1x."),
         ("Bank compared", f"PC Standard Pay Type = {EXPENSE_PAY_TYPE}, record valid today, vs H1P IT0009 subtype "
                           f"{H1P_SUBTY} valid today. Fields: account number, bank key (PC Routing Number or Bank "
                           f"external code), IBAN, bank country, payee. Values never shown – only same / differs."),
@@ -324,8 +342,11 @@ def main():
         by.to_excel(xw, sheet_name="Summary", index=False, startrow=len(pop) + 3)
         out.to_excel(xw, sheet_name="PC vs H1P", index=False)
         legend = pd.DataFrame([
-            ("1 Not in H1P at all", "PC Person Id has no PERNR in H1P PA0709. Replication (BIB) – fix in the "
-                                    "People Connect → H1P integration, not a vendor issue."),
+            ("1 Not in H1P", "The person's PC worker ID is not a PERNR in H1P. Replication (BIB) – fix in the "
+                             "People Connect → H1P integration, not a vendor issue."),
+            ("1x Can't be linked", "No worker ID on any of the person's PC rows (rows without payment info carry none) "
+                                   "and the PC Person Id is not an H1P GIN, so they can't be matched from this export. "
+                                   "Not a finding – needs a PC export with the worker / user ID on every row."),
             ("2 No current H1P assignment", "PERNR exists but no PA0001 record valid today (hire / transfer not "
                                             "replicated yet, or ended in H1P)."),
             ("3 Company code differs", "None of the person's PERNRs has the PC company code in H1P PA0001 today."),
