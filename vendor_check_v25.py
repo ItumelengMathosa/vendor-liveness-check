@@ -45,9 +45,9 @@ v21 (30 Nov 2026), from the US07 incident findings:
     in more than one CREATE variant (duplicate risk; only variants used by jobs if a TBTCP extract is present)
   - wording: 'deliberate mapping' -> 'expected' (placeholder NONL / company code not in E1P)
 
-v25 (8 Dec 2026): new sheet 'Missing address by EE group' (active in scope, IT0006 sub 1, by PERSG/PERSK)
-     and new sheet 'Bank H1P vs E1P' (IT0009 valid today compared between H1P and E1P PA0009 files;
-     account numbers masked). Active in scope gets EE group/subgroup, address and bank-comparison columns.
+v25 (9 Dec 2026): only employees whose H1P PA0001 record valid today has controlling area (KOKRS) SLB1 are checked
+     (INCLUDE_KOKRS at the top); the others are left out like cost centre SLB8 / employee group 9 and counted on the
+     Summary. The H1P PA0001 extract must now also include KOKRS.
 v24 (8 Dec 2026):
   - new first tab 'Dashboard' (styled like Vendor_Liveness_Dashboard.xlsx): KPI cards, vendor status of all active
     in-scope employees, creation progress of the missing vendors, SM35 failures by issue / issue group / country,
@@ -119,7 +119,7 @@ class Progress:
         print(f"   {'TOTAL':<58} {fmt_secs(total):>8}")
 
 
-PROG = Progress(16)
+PROG = Progress(15)
 FILES_READ = {}          # v21: path -> rows read (for the 'Extracts used' sheet)
 LEGEND_COLS = {}         # v21: sheet title -> {column index: width} of explanation tables (kept by the final formatting)
 
@@ -155,6 +155,10 @@ VENDOR_RX = r"^EV0*(\d+)$"        # v21: only EV + PERNR. Old E + 8 digits = E +
 # v23: H1P employees left out of every check (PA0001 record valid today)
 EXCLUDE_KOSTL = {"SLB8"}      # cost centre(s)
 EXCLUDE_PERSG = {"9"}         # employee group(s)
+INCLUDE_KOKRS = {"SLB1"}      # v25: only employees in these controlling area(s); empty set = no filter
+EXCL_TXT = ", ".join([f"cost centre {'/'.join(sorted(EXCLUDE_KOSTL))}"] * bool(EXCLUDE_KOSTL)
+                     + [f"employee group {'/'.join(sorted(EXCLUDE_PERSG))}"] * bool(EXCLUDE_PERSG)
+                     + [f"controlling area other than {'/'.join(sorted(INCLUDE_KOKRS))}"] * bool(INCLUDE_KOKRS))
 BANK_SUBTY = "2"              # IT0009 subtype RPRAPA00 uses (variant p_subty9, default 2 = travel expenses)   # PERNR from the vendor number: EV<pernr> or E<pernr>
 TODAY = pd.Timestamp(date.today())
 
@@ -172,8 +176,7 @@ ALIASES = {
     "loevm":   ["loevm", "delf", "deletion flag", "del. flag", "delflag", "d", "co.cde deletion flag"],
     "country": ["ctr", "country", "land1", "country key", "molga"],
     "city":    ["ort01", "city", "cty"],
-    "emftx":   ["emftx", "payee", "payee name", "payee text", "payee's name"],                  # v24
-    "bkref":   ["bkref", "reference", "bank reference", "reference specs", "ref. specs", "reference details"],  # v24
+    "kokrs":   ["kokrs", "coar", "co area", "co. area", "controlling area", "contr. area", "contrarea"],   # v25
     "kostl":   ["kostl", "cost center", "cost centre", "cost ctr", "costcenter", "cost cntr", "cctr"],   # v23
     # columns of the team's error list
     "empid":   ["employee id", "emp id", "employeeid", "gin", "person id"],
@@ -617,8 +620,8 @@ def write_dashboard(xw, active_scope):
     xw.sheets["Error Mapping"].sheet_state = "hidden"
     notes = [
         "How this workbook was built",
-        "Source: this run's 'Active in scope' sheet (active employees in live ITT company codes; cost centre SLB8, "
-        "employee group 9 and IS PERNRs left out).",
+        f"Source: this run's 'Active in scope' sheet (active employees in live ITT company codes; {EXCL_TXT} "
+        "and IS PERNRs left out).",
         f"'{DETAIL}' holds every row with Vendor status = 'Missing - no employee vendor at all' (missing in E1P).",
         "",
         "Final Cause / Reason (combined column)",
@@ -667,8 +670,8 @@ def write_dashboard(xw, active_scope):
 
     put("B2", "Vendor Liveness - Missing Employee Vendors (E1P)", 16, True)
     ws.row_dimensions[2].height = 24.6
-    put("B3", f"Run {TODAY:%d.%m.%Y} - after all filters: live ITT company codes, active employees; cost centre "
-              f"SLB8, employee group 9 and IS PERNRs left out."
+    put("B3", f"Run {TODAY:%d.%m.%Y} - after all filters: live ITT company codes, active employees; "
+              f"{EXCL_TXT} and IS PERNRs left out."
               + ("" if team_data else " No team SM35 findings in this run, so every missing vendor shows as "
                                        "'Not attempted'."), 9, color=MUTED)
 
@@ -925,9 +928,6 @@ def run(folder: Path):
     f_017 = find_file(folder, "pa0017", False)
     # bank details: RPRAPA00 reads the E1P copy, so E1P PA0009 is preferred
     f_pa9 = find_file(folder, "pa0009", False, e1p=True) or find_file(folder, "pa0009", False, e1p=False)
-    # v24: both copies of PA0009, for the H1P vs E1P bank comparison
-    f_pa9_h1p = find_file(folder, "pa0009", False, e1p=False)
-    f_pa9_e1p = find_file(folder, "pa0009", False, e1p=True)
     have_ven = bool(f_lfb1s)
     # v21: prefer a file named like RPRAPA00 variants (an RFBIKR00 variant print in the same folder is ignored)
     _vfiles = [p for p in sorted(folder.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1081,24 +1081,30 @@ def run(folder: Path):
     else:
         emp = emp.drop_duplicates("PERNR", keep="last")
     emp = emp[emp["PERNR"] != ""]
-    # v23: leave out cost centre SLB8 and employee group 9 (H1P PA0001 record valid today)
+    # v23: leave out cost centre SLB8 and employee group 9; v25: keep only controlling area SLB1
+    # (all from the H1P PA0001 record valid today)
     c_kostl = pick(p1, "kostl", required=False)
     c_persg = pick(p1, "PERSG", required=False, aliases=ORG_ALIASES["PERSG"])
-    if c_kostl is None or c_persg is None:
-        sys.exit("ERROR: H1P PA0001 extract needs the Cost Center (KOSTL) and Employee Group (PERSG) columns "
-                 "to exclude cost centre %s / employee group %s. Columns in file: %s"
-                 % ("/".join(sorted(EXCLUDE_KOSTL)), "/".join(sorted(EXCLUDE_PERSG)), list(p1.columns)))
+    c_kokrs = pick(p1, "kokrs", required=False)
+    if c_kostl is None or c_persg is None or (INCLUDE_KOKRS and c_kokrs is None):
+        sys.exit("ERROR: H1P PA0001 extract needs the Cost Center (KOSTL), Employee Group (PERSG) and Controlling "
+                 "Area (KOKRS) columns to filter on %s. Columns in file: %s" % (EXCL_TXT, list(p1.columns)))
     _k = p1.loc[emp.index, c_kostl].astype(str).str.strip().str.upper()
     _g = p1.loc[emp.index, c_persg].astype(str).str.strip().str.upper()
     _why = pd.Series("", index=emp.index)
     _why[_k.isin(EXCLUDE_KOSTL)] = "cost centre " + _k
     _why[_g.isin(EXCLUDE_PERSG)] = (_why + ", ").where(_why != "", "") + "employee group " + _g
-    _why = _why.where(_k.isin(EXCLUDE_KOSTL) | _g.isin(EXCLUDE_PERSG), "")
+    _a = p1.loc[emp.index, c_kokrs].astype(str).str.strip().str.upper() if c_kokrs else pd.Series("", index=emp.index)
+    _out_a = ~_a.isin(INCLUDE_KOKRS) if INCLUDE_KOKRS else pd.Series(False, index=emp.index)
+    _why[_out_a] = (_why + ", ").where(_why != "", "") + "controlling area " + _a.replace("", "(blank)")
+    _why = _why.where(_k.isin(EXCLUDE_KOSTL) | _g.isin(EXCLUDE_PERSG) | _out_a, "")
     EXCLUDED = dict(zip(emp.loc[_why != "", "PERNR"], _why[_why != ""]))
     n_ex_k, n_ex_g = int(_k.isin(EXCLUDE_KOSTL).sum()), int(_g.isin(EXCLUDE_PERSG).sum())
+    n_ex_a = int(_out_a.sum())
     emp = emp[_why == ""]
     PROG.note(f"Excluded {len(EXCLUDED):,} employees (cost centre {'/'.join(sorted(EXCLUDE_KOSTL))}: {n_ex_k:,}, "
-              f"employee group {'/'.join(sorted(EXCLUDE_PERSG))}: {n_ex_g:,})")
+              f"employee group {'/'.join(sorted(EXCLUDE_PERSG))}: {n_ex_g:,}, controlling area not "
+              f"{'/'.join(sorted(INCLUDE_KOKRS))}: {n_ex_a:,}; one employee can count in more than one)")
 
     def cocd_today(path, label):
         """PERNR -> company code valid today, from a PA0001 / PA0017 style file (blank BUKRS ignored)."""
@@ -1327,99 +1333,6 @@ def run(folder: Path):
         if p not in addr:
             return future_txt(addr_future[p]) if p in addr_future else "NO"
         return "Yes, but city empty" if p in city_missing else "Yes"
-
-    # ---- v24: bank details H1P vs E1P (IT0009 record valid today, per PERNR + subtype) ----
-    PROG.step("Bank details: H1P vs E1P (PA0009)")
-    BANK_FIELDS = [("banks", "Bank country"), ("bankl", "Bank key"), ("bankn", "Account number"),
-                   ("zlsch", "Payment method"), ("emftx", "Payee"), ("bkref", "Bank reference")]
-    bank_cmp, bank_cmp_info, bank_cmp_of = pd.DataFrame(), [], {}
-
-    def _bnorm(x, key):
-        t = re.sub(r"\s+", " ", str(x).strip().upper())
-        if re.fullmatch(r"\d+\.0", t):
-            t = t[:-2]                                     # Excel turned the number into 123.0
-        if key in ("bankn", "bankl"):
-            t = t.replace(" ", "").lstrip("0")             # leading zeros are often lost in exports
-        return t
-
-    def _mask(v):
-        v = str(v).strip()
-        v = "" if v.lower() == "nan" else v
-        return "" if not v else (("…" + v[-4:] if len(v) > 4 else "…") + f" ({len(v)} chars)")
-
-    def bank_records(path, label):
-        t = read_table(path)
-        cp, cs = pick(t, "pernr"), pick(t, "subty", required=False)
-        cb, ce = pick(t, "begda", required=False), pick(t, "endda", required=False)
-        cols = {k: pick(t, k, required=False) for k, _ in BANK_FIELDS}
-        d = pd.DataFrame({"PERNR": t[cp].map(norm_pernr),
-                          "SUBTY": t[cs].astype(str).str.strip().str.lstrip("0").replace("", "0") if cs else "?"})
-        d["Begin"] = t[cb].map(to_date) if cb else pd.NaT
-        d["End"] = t[ce].map(to_date) if ce else pd.NaT
-        for k, c in cols.items():
-            if c:
-                d[k] = t[c].astype(str)
-        d = d[d["PERNR"] != ""]
-        if cb and ce:
-            d = d[(d["Begin"] <= TODAY) & (d["End"] >= TODAY)]
-        d = d.sort_values("Begin").drop_duplicates(["PERNR", "SUBTY"], keep="last")
-        print(f"{label} ({path.name}): {len(d)} PERNR/subtype records valid today; fields: "
-              + ", ".join(k for k, c in cols.items() if c))
-        return d, {k for k, c in cols.items() if c}
-
-    if f_pa9_h1p and f_pa9_e1p:
-        h9, hf = bank_records(f_pa9_h1p, "H1P PA0009")
-        e9, ef = bank_records(f_pa9_e1p, "E1P PA0009")
-        keys = [k for k, _ in BANK_FIELDS if k in hf and k in ef]
-        names = dict(BANK_FIELDS)
-        h9 = h9[h9["PERNR"].isin(set(emp["PERNR"]))]                 # v23 exclusions apply here too
-        e9 = e9[e9["PERNR"].isin(set(emp["PERNR"]))]
-        e_subs = set(e9["SUBTY"])
-        skipped = sorted(set(h9["SUBTY"]) - e_subs)
-        m = h9.merge(e9, on=["PERNR", "SUBTY"], how="outer", suffixes=("_H", "_E"), indicator=True)
-        m = m[m["SUBTY"].isin(e_subs)]                            # subtypes E1P never has are reported, not compared
-        rows = []
-        for r in m.to_dict("records"):
-            if r["_merge"] == "left_only":
-                res, diff = "Missing in E1P", []
-            elif r["_merge"] == "right_only":
-                res, diff = "Only in E1P (no H1P record valid today)", []
-            else:
-                diff = [names[k] for k in keys if _bnorm(r[k + "_H"], k) != _bnorm(r[k + "_E"], k)]
-                res = ("Different: " + ", ".join(diff)) if diff else "Same"
-            bd, ed = r.get("Begin_H"), r.get("Begin_E")
-            rows.append({
-                "PERNR": r["PERNR"], "Subtype": r["SUBTY"], "Result": res,
-                "Employment status (H1P)": status_flag(r["PERNR"]),
-                "Company code (H1P)": cur_cocd.get(r["PERNR"], ""),
-                "H1P valid from": bd.strftime("%d.%m.%Y") if pd.notna(bd) else "",
-                "E1P valid from": ed.strftime("%d.%m.%Y") if pd.notna(ed) else "",
-                "Start dates differ": ("Yes" if pd.notna(bd) and pd.notna(ed) and bd != ed else ""),
-                "Bank country H1P / E1P": f'{r.get("banks_H", "") if "banks" in keys else ""} / {r.get("banks_E", "") if "banks" in keys else ""}'.replace("nan", ""),
-                "Bank key H1P / E1P": f'{r.get("bankl_H", "") if "bankl" in keys else ""} / {r.get("bankl_E", "") if "bankl" in keys else ""}'.replace("nan", ""),
-                "Account (last 4, length) H1P / E1P": (f'{_mask(r.get("bankn_H", ""))} / {_mask(r.get("bankn_E", ""))}'
-                                               if "bankn" in keys else ""),
-                "Payment method H1P / E1P": f'{r.get("zlsch_H", "") if "zlsch" in keys else ""} / {r.get("zlsch_E", "") if "zlsch" in keys else ""}'.replace("nan", ""),
-                "Payee differs": ("Yes" if "Payee" in diff else "") if "emftx" in keys else "n/a",
-            })
-        allc = pd.DataFrame(rows)
-        if len(allc):
-            bank_cmp_of = {(p, s_): res for p, s_, res in zip(allc["PERNR"], allc["Subtype"], allc["Result"])}
-            act = allc[allc["Employment status (H1P)"].isin(["Active", ""])]
-            bank_cmp = allc[allc["Result"] != "Same"].sort_values(["Result", "PERNR"])
-            res_short = act["Result"].map(lambda x: "Different" if x.startswith("Different") else x)
-            bank_cmp_info = [("Fields compared", ", ".join(names[k] for k in keys) or "none"),
-                             ("Subtypes compared (present in E1P file)", ", ".join("subtype " + x for x in sorted(e_subs)) or "none"),
-                             ("Subtypes only in H1P file (not compared – not in E1P at all)", ", ".join("subtype " + x for x in skipped) or "none"),
-                             *[(f"   active: {k}", int(v)) for k, v in res_short.value_counts().items()]]
-        print("Bank H1P vs E1P: " + " | ".join(f"{k}: {v}" for k, v in bank_cmp_info))
-    else:
-        print("Bank H1P vs E1P: skipped – needs both an H1P PA0009 file and an E1P PA0009 file (name with 'e1p')")
-
-    def bank_cmp_flag(p, sub=BANK_SUBTY):
-        if not (f_pa9_h1p and f_pa9_e1p):
-            return ""
-        return bank_cmp_of.get((p, sub.lstrip("0") or "0"), "No record valid today in either")
 
     # v19: IS PERNRs (international assignment, BMHR/BM51) are skipped as agreed with the team – the person's
     # local PERNR carries the vendor. They are listed separately on sheet 'IS PERNRs (skipped)'.
@@ -1828,37 +1741,7 @@ def run(folder: Path):
         "Team: reason for failure": [team_of.get((p, c), team_p.get(p, ("", "")))[1]
                                      for p, c in zip(ais["PERNR"], ais["VendorCoCd"])],
         "Pre-create risks": [risk_txt.get((p, c), "") for p, c in zip(ais["PERNR"], ais["VendorCoCd"])],
-        # v24
-        "EE group": ais["PERSG"] if "PERSG" in ais and ais["PERSG"] is not None else "",
-        "EE subgroup": ais["PERSK"] if "PERSK" in ais and ais["PERSK"] is not None else "",
-        "Permanent address (PA0006 sub 1)": ais["PERNR"].map(addr_flag),
-        f"Bank H1P vs E1P (sub {BANK_SUBTY})": ais["PERNR"].map(bank_cmp_flag),
     }) if have_ven else pd.DataFrame()
-
-    # v24: missing permanent / mailing address (IT0006 sub 1) by employee group + subgroup, active in scope
-    addr_grp = pd.DataFrame()
-    if addr is not None and len(ais):
-        g = pd.DataFrame({"EE group": (ais["PERSG"] if ais.get("PERSG") is not None else pd.Series("", index=ais.index)).fillna("").replace("", "(blank)"),
-                          "EE subgroup": (ais["PERSK"] if ais.get("PERSK") is not None else pd.Series("", index=ais.index)).fillna("").replace("", "(blank)"),
-                          "CoCd": ais["VendorCoCd"], "A": ais["PERNR"].map(addr_flag)})
-        g["No address"] = g["A"] == "NO"
-        g["Future-dated only"] = g["A"].str.startswith("Future")
-        g["City empty"] = g["A"] == "Yes, but city empty"
-        g["Missing (any)"] = g["No address"] | g["Future-dated only"] | g["City empty"]
-        addr_grp = g.groupby(["EE group", "EE subgroup"]).agg(
-            **{"Active employees in scope": ("A", "size"), "No address": ("No address", "sum"),
-               "Future-dated only": ("Future-dated only", "sum"), "City empty": ("City empty", "sum"),
-               "Missing (any)": ("Missing (any)", "sum")}).reset_index()
-        addr_grp["% missing"] = (addr_grp["Missing (any)"] / addr_grp["Active employees in scope"]).round(3)
-        top = (g[g["Missing (any)"]].groupby(["EE group", "EE subgroup", "CoCd"]).size().reset_index(name="n")
-               .sort_values("n", ascending=False).groupby(["EE group", "EE subgroup"])
-               .apply(lambda d: ", ".join(f"{c} ({n})" for c, n in zip(d["CoCd"].head(5), d["n"].head(5))))
-               if g["Missing (any)"].any() else pd.Series(dtype=str))
-        addr_grp["Company codes with most missing (top 5)"] = [top.get((a, b), "") for a, b in
-                                                               zip(addr_grp["EE group"], addr_grp["EE subgroup"])]
-        addr_grp = addr_grp.sort_values(["Missing (any)", "% missing"], ascending=False)
-        print("Missing address by EE group/subgroup: %d groups, %d active employees missing"
-              % (len(addr_grp), int(addr_grp["Missing (any)"].sum())))
     if len(active_scope):
         print("Active in scope (IS PERNRs skipped): %d | vendor status: %s"
               % (len(active_scope), active_scope["Vendor status"].value_counts().to_dict()))
@@ -1964,8 +1847,8 @@ def run(folder: Path):
         ("Company codes in liveness table", len(known_cocd)),
         (f"…of which {LIVE_COLUMN}", len(live_set)),
         ("Vendor/company-code rows (LFB1)", len(ven)),
-        ("Employees EXCLUDED (cost centre %s / employee group %s)" % ("/".join(sorted(EXCLUDE_KOSTL)), "/".join(sorted(EXCLUDE_PERSG))),
-         f"{len(EXCLUDED)} (cost centre: {n_ex_k}, employee group: {n_ex_g})"),
+        (f"Employees EXCLUDED ({EXCL_TXT})",
+         f"{len(EXCLUDED)} (cost centre: {n_ex_k}, employee group: {n_ex_g}, controlling area: {n_ex_a})"),
         ("Employees with PA0001 valid today", len(emp)),
         ("…of which leavers / not active (PA0000)", int((~emp["Status"].isin(["Active"])).sum()) if f_pa0 else "n/a (no pa0000 file)"),
         (f"Employees in a {LIVE_COLUMN} rule (all statuses)", int((emp["Live"] == "Yes").sum())),
@@ -1982,11 +1865,6 @@ def run(folder: Path):
         *[(f"   vendor status: {k}", int(v)) for k, v in
           (active_scope["Vendor status"].value_counts().items() if len(active_scope) else [])],
         ("Active employees whose vendor is only in another company code", len(old_cocd)),
-        ("Active in scope missing permanent address (IT0006 sub 1) – see 'Missing address by EE group'",
-         int(addr_grp["Missing (any)"].sum()) if len(addr_grp) else ("n/a (no pa0006 file)" if addr is None else 0)),
-        ("Bank details H1P vs E1P (PA0009, record valid today)",
-         "compared – see 'Bank H1P vs E1P'" if (f_pa9_h1p and f_pa9_e1p) else "n/a (needs H1P and E1P pa0009 files)"),
-        *[("   " + k.strip(), v) for k, v in bank_cmp_info],
         ("H1P vs E1P real discrepancies (active; NONL / not-in-E1P company codes excluded)",
          len(disc) if e1p_cocd_of is not None else "n/a (no E1P pa0001 file)"),
         ("Company codes in more than one RPRAPA00 CREATE variant",
@@ -2010,7 +1888,7 @@ def run(folder: Path):
         ("Error list: rows / unique problems", f'{int(err_out["Times in list"].sum())} / {len(err_out)}' if len(err_out) else "no errors file"),
         ("…vendor errors where the vendor exists now (reprocess)",
          int(err_out["Likely cause (script)"].str.startswith("Vendor exists now").sum()) if len(err_out) else 0),
-        ("Files used", ", ".join(p.name for p in [f_live, *f_lfb1s, f_pa1, f_pa1_e1p, f_017, f_pa0, f_pa0_e1p, f_709, f_err, f_pa6, f_pa9, f_pa9_h1p] if p)),
+        ("Files used", ", ".join(p.name for p in [f_live, *f_lfb1s, f_pa1, f_pa1_e1p, f_017, f_pa0, f_pa0_e1p, f_709, f_err, f_pa6, f_pa9] if p)),
         ("Extracts pulled (oldest – newest)", ext_range),
     ], columns=["Item", "Value"])
 
@@ -2199,9 +2077,6 @@ def run(folder: Path):
                 ("Vendor exists in company codes", "Company codes of those vendors"),
                 ("E1P PA0001 vs H1P", "Same / DIFFERENT: E1P has X / NOT in E1P"),
                 ("Cause (if not OK)", "Main cause from the 'At risk' sheet"),
-                ("EE group / EE subgroup", "PERSG / PERSK from H1P PA0001 (v24)"),
-                ("Permanent address (PA0006 sub 1)", "Yes / NO / Future dated to … / Yes, but city empty (v24)"),
-                (f"Bank H1P vs E1P (sub {BANK_SUBTY})", "Same / Different: fields / Missing in E1P – see sheet 'Bank H1P vs E1P' (v24)"),
             ], steps=[
                 ("ZHUM_LIVENESS", "Company codes / rules with 'Live ITT' ticked."),
                 ("H1P PA0001 / PA0000", "Employees with a record valid today in those company codes and employment "
@@ -2209,48 +2084,6 @@ def run(folder: Path):
                 ("H1P PA0709", "GIN of each employee."),
                 ("E1P LFB1", "Vendors per PERNR + company code; vendor status assigned as above."),
                 ("At risk", "Cause added for employees without a usable vendor."),
-            ])
-        if len(addr_grp):                                                                     # v24
-            addr_grp.to_excel(xw, sheet_name="Missing address by EE group", index=False)
-            xw.sheets["Missing address by EE group"].column_dimensions["G"].number_format = "0.0%"
-            for _c in xw.sheets["Missing address by EE group"]["G"][1:]:
-                _c.number_format = "0.0%"
-            add_legend(xw.sheets["Missing address by EE group"], len(addr_grp.columns) + 2, [
-                ("What this sheet shows", "Active employees in scope (same population as 'Active in scope') grouped by "
-                                          "employee group and subgroup, with how many have no usable permanent / "
-                                          "mailing address (IT0006 subtype 1, the address RPRAPA00 uses for the vendor)."),
-                ("EE group / EE subgroup", "PERSG / PERSK from the H1P PA0001 record valid today. Meaning: SE16 T501T / T503T"),
-                ("No address", "No IT0006 subtype 1 record valid today"),
-                ("Future-dated only", "A record exists but starts after today"),
-                ("City empty", "Record valid today but the city is blank"),
-                ("Missing (any)", "Sum of the three"),
-                ("% missing", "Missing (any) / active employees in scope in that group"),
-                ("Company codes with most missing", "Where the missing ones sit (company code (count))"),
-            ], steps=[
-                ("Active in scope", "Took every active, live, non-IS, non-excluded employee."),
-                ("PA0006", "Checked the address valid today (E1P copy preferred, as RPRAPA00 reads E1P)."),
-                ("PA0001", "Grouped by employee group and subgroup."),
-            ])
-        if len(bank_cmp):                                                                     # v24
-            bank_cmp.to_excel(xw, sheet_name="Bank H1P vs E1P", index=False)
-            PROG.note("sheet 'Bank H1P vs E1P': %s rows" % format(len(bank_cmp), ","))
-            add_legend(xw.sheets["Bank H1P vs E1P"], len(bank_cmp.columns) + 2, [
-                ("What this sheet shows", "Employees whose IT0009 bank details valid today differ between H1P and E1P, "
-                                          "or exist in only one system – e.g. a change that never reached E1P because the "
-                                          "ALE transfer got stuck (GIN 02199594). Only differences are listed."),
-                ("Result", "Missing in E1P / Different: <fields> / Only in E1P"),
-                ("Subtype", "IT0009 subtype. Only subtypes that exist in the E1P file are compared; subtypes E1P never "
-                            "receives are listed on the Summary instead."),
-                ("Start dates differ", "Yes = the records valid today start on different dates (newer record in one system)"),
-                ("Account (last 4)", "Masked – last 4 characters only. Leading zeros ignored in the comparison"),
-                ("Payee differs", "Payee name (EMFTX) differs – value not shown"),
-                ("Next step", "Missing / different in E1P: check SM58 in H1P and WE02 in E1P, then resend (PFAL) after "
-                              "checking with the team. Different vendor bank data follows after the next RPRAPA00 run."),
-            ], steps=[
-                ("H1P PA0009 / E1P PA0009", "Record valid today per PERNR + subtype in each system."),
-                ("Exclusions", "Cost centre SLB8 / employee group 9 removed (as everywhere)."),
-                ("Compare", "Bank country, bank key, account number, payment method, payee and reference – whichever "
-                            "columns are in both files."),
             ])
         if len(old_cocd):
             old_cocd.to_excel(xw, sheet_name="Vendor in other CoCd", index=False)
