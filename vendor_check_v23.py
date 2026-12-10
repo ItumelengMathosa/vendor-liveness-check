@@ -45,6 +45,8 @@ v21 (30 Nov 2026), from the US07 incident findings:
     in more than one CREATE variant (duplicate risk; only variants used by jobs if a TBTCP extract is present)
   - wording: 'deliberate mapping' -> 'expected' (placeholder NONL / company code not in E1P)
 
+v23a (8 Dec 2026, Dondolo): read_table checks empty / repeated-heading rows column by column instead of turning the
+     whole table into one text array, which ran to GBs of memory on large LFB1 extracts. Same rows are dropped.
 v23 (7 Dec 2026): employees in cost centre SLB8 or employee group 9 (H1P PA0001 record valid today) are
      left out of every check; the H1P PA0001 extract must include KOSTL and PERSG. Counted on the Summary.
 v22 (4 Dec 2026), from the team's SM35 findings ('Vendor Creation Status' / 'Reason For Failure'):
@@ -318,11 +320,15 @@ def read_table(path: Path) -> pd.DataFrame:
     df = df.iloc[:, [i for i, c in enumerate(df.columns) if c]]   # drop unnamed columns (by position: names can repeat)
     # v20: vectorised (was a row-by-row apply – the slowest part of the script). Same rules:
     # drop rows that are empty, and rows that repeat the heading (spool / list exports repeat it on every page)
+    # v23a: checked column by column - one text array for the whole table needed GBs for large extracts (LFB1)
     if len(df) and df.shape[1]:
-        cells = np.char.strip(df.to_numpy(dtype=str))
-        blank = (cells == "").all(axis=1)
-        hdr_vals = np.array([str(c).strip() for c in df.columns], dtype=str)
-        repeat = (cells == hdr_vals).all(axis=1)
+        # start with every row marked; a row stays marked only if ALL its columns are empty / equal to the heading
+        blank = np.ones(len(df), dtype=bool)
+        repeat = np.ones(len(df), dtype=bool)
+        for i, h in enumerate(df.columns):
+            col = df.iloc[:, i].astype(str).str.strip()
+            blank &= (col == "").to_numpy(dtype=bool)
+            repeat &= (col == str(h).strip()).to_numpy(dtype=bool)
         df = df[~(blank | repeat)]
     t = time.perf_counter() - t_read
     PROG.note(f"read {path.name}: {len(df):,} rows × {df.shape[1]} columns in {t:.1f}s")

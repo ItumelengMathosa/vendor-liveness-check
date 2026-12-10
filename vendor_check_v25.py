@@ -45,9 +45,11 @@ v21 (30 Nov 2026), from the US07 incident findings:
     in more than one CREATE variant (duplicate risk; only variants used by jobs if a TBTCP extract is present)
   - wording: 'deliberate mapping' -> 'expected' (placeholder NONL / company code not in E1P)
 
-v25 (9 Dec 2026): only employees whose H1P PA0001 record valid today has controlling area (KOKRS) SLB1 are checked
+v25 (9 Dec 2026, Dondolo): only employees whose H1P PA0001 record valid today has controlling area (KOKRS) SLB1 are checked
      (INCLUDE_KOKRS at the top); the others are left out like cost centre SLB8 / employee group 9 and counted on the
      Summary. The H1P PA0001 extract must now also include KOKRS.
+     Built on v24. It replaced another v25 (8 Dec 2026: 'Missing address by EE group', 'Bank H1P vs E1P'); those
+     sheets are in v26 and later, which do not have this SLB1 filter.
 v24 (8 Dec 2026):
   - new first tab 'Dashboard' (styled like Vendor_Liveness_Dashboard.xlsx): KPI cards, vendor status of all active
     in-scope employees, creation progress of the missing vendors, SM35 failures by issue / issue group / country,
@@ -156,6 +158,8 @@ VENDOR_RX = r"^EV0*(\d+)$"        # v21: only EV + PERNR. Old E + 8 digits = E +
 EXCLUDE_KOSTL = {"SLB8"}      # cost centre(s)
 EXCLUDE_PERSG = {"9"}         # employee group(s)
 INCLUDE_KOKRS = {"SLB1"}      # v25: only employees in these controlling area(s); empty set = no filter
+# v25: the active filters as text, built from the settings above, so the Dashboard, Summary and error messages
+# always describe the filters that were really used
 EXCL_TXT = ", ".join([f"cost centre {'/'.join(sorted(EXCLUDE_KOSTL))}"] * bool(EXCLUDE_KOSTL)
                      + [f"employee group {'/'.join(sorted(EXCLUDE_PERSG))}"] * bool(EXCLUDE_PERSG)
                      + [f"controlling area other than {'/'.join(sorted(INCLUDE_KOKRS))}"] * bool(INCLUDE_KOKRS))
@@ -1086,6 +1090,7 @@ def run(folder: Path):
     c_kostl = pick(p1, "kostl", required=False)
     c_persg = pick(p1, "PERSG", required=False, aliases=ORG_ALIASES["PERSG"])
     c_kokrs = pick(p1, "kokrs", required=False)
+    # v25: stop if a filter column is missing, rather than run with that filter silently switched off
     if c_kostl is None or c_persg is None or (INCLUDE_KOKRS and c_kokrs is None):
         sys.exit("ERROR: H1P PA0001 extract needs the Cost Center (KOSTL), Employee Group (PERSG) and Controlling "
                  "Area (KOKRS) columns to filter on %s. Columns in file: %s" % (EXCL_TXT, list(p1.columns)))
@@ -1094,13 +1099,15 @@ def run(folder: Path):
     _why = pd.Series("", index=emp.index)
     _why[_k.isin(EXCLUDE_KOSTL)] = "cost centre " + _k
     _why[_g.isin(EXCLUDE_PERSG)] = (_why + ", ").where(_why != "", "") + "employee group " + _g
+    # v25: _a = controlling area per employee; _out_a = True when it is not in INCLUDE_KOKRS (a blank one is left
+    # out too). _why collects every reason an employee is left out; empty = the employee is checked
     _a = p1.loc[emp.index, c_kokrs].astype(str).str.strip().str.upper() if c_kokrs else pd.Series("", index=emp.index)
     _out_a = ~_a.isin(INCLUDE_KOKRS) if INCLUDE_KOKRS else pd.Series(False, index=emp.index)
     _why[_out_a] = (_why + ", ").where(_why != "", "") + "controlling area " + _a.replace("", "(blank)")
     _why = _why.where(_k.isin(EXCLUDE_KOSTL) | _g.isin(EXCLUDE_PERSG) | _out_a, "")
     EXCLUDED = dict(zip(emp.loc[_why != "", "PERNR"], _why[_why != ""]))
     n_ex_k, n_ex_g = int(_k.isin(EXCLUDE_KOSTL).sum()), int(_g.isin(EXCLUDE_PERSG).sum())
-    n_ex_a = int(_out_a.sum())
+    n_ex_a = int(_out_a.sum())       # v25: left out because of the controlling area (may overlap with the other two)
     emp = emp[_why == ""]
     PROG.note(f"Excluded {len(EXCLUDED):,} employees (cost centre {'/'.join(sorted(EXCLUDE_KOSTL))}: {n_ex_k:,}, "
               f"employee group {'/'.join(sorted(EXCLUDE_PERSG))}: {n_ex_g:,}, controlling area not "
