@@ -130,7 +130,7 @@ def main():
     if pc_name:
         f_pc = folder / pc_name
     else:
-        hits = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(("~$", "."))
+        hits = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(("~$", ".", "PC_vs_H1P_"))
                 and re.search(r"bankrecon|^pc_|people.?connect", p.name, re.I)]
         if not hits:
             sys.exit("No PC export found – name it with 'pc_' / 'bankrecon' or pass --pc <file name>")
