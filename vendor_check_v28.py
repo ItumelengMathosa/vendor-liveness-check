@@ -892,10 +892,11 @@ def write_dashboard(xw, active_scope):
                        else set(det["EE group"])), key=lambda x: (len(x), x))
     _kok_vals = sorted(EXCLUDE_KOKRS)
     P_IS = 13                                           # row of the IS PERNR switch (column O)
-    P_K0, P_K1 = P_IS + 1, P_IS + len(_kok_vals)        # controlling-area rows
-    P_E0, P_E1 = P_K1 + 1, P_K1 + len(_eeg_vals)        # EE-group rows
-    P_TXT = [("Company code", P_E1 + 3), ("Country", P_E1 + 4), ("Cost center", P_E1 + 5)]   # v28h: typed lists
-    P_END = P_E1 + 5
+    P_E0, P_E1 = P_IS + 1, P_IS + len(_eeg_vals)        # EE-group rows
+    # v28h/i: typed lists (mode + comma-separated values); controlling area defaults to 'Exclude these: SLB8'
+    P_TXT = [("Controlling area", P_E1 + 3), ("Company code", P_E1 + 4), ("Country", P_E1 + 5),
+             ("Cost center", P_E1 + 6)]
+    P_END = P_E1 + 6
 
     def txt_ok(x, r, prow):
         """Typed-list filter: mode in N (All / Only these / Exclude these), comma-separated values in O."""
@@ -908,9 +909,8 @@ def write_dashboard(xw, active_scope):
         """Excel formula: 1 if the row is in the current Live-filter view, else 0."""
         D = "Dashboard!"
         return (f'=IF(AND(OR({i}{r}<>"Yes",{D}$O${P_IS}="Include"),'
-                f'IFERROR(INDEX({D}$O${P_K0}:$O${P_K1},MATCH({k}{r},{D}$N${P_K0}:$N${P_K1},0)),"Include")="Include",'
                 f'IFERROR(INDEX({D}$O${P_E0}:$O${P_E1},MATCH({e}{r},{D}$N${P_E0}:$N${P_E1},0)),"Include")="Include",'
-                + ",".join(txt_ok(x, r, pr) for x, (_, pr) in zip((c, n, t), P_TXT)) + "),1,0)")
+                + ",".join(txt_ok(x, r, pr) for x, (_, pr) in zip((k, c, n, t), P_TXT)) + "),1,0)")
     det["In current view (Dashboard filters)"] = [inview(r, "N", "Q", "S", "C", "D", "R") for r in range(2, len(det) + 2)]
     LEGEND_COLS.setdefault(DETAIL, {})[det.columns.get_loc("In current view (Dashboard filters)") + 1] = 14
     write_df(xw, det, DETAIL)
@@ -1242,7 +1242,6 @@ def write_dashboard(xw, active_scope):
     dv = DataValidation(type="list", formula1='"Include,Exclude"', allow_blank=False)
     ws.add_data_validation(dv)
     rows_p = [(P_IS, "IS PERNRs (BMHR / BM51)", "Yes", "Exclude")]
-    rows_p += [(P_K0 + j, "Controlling area", k, "Exclude") for j, k in enumerate(_kok_vals)]
     _eeg_name = {**KNOWN_PERSG, **{g: "External/Contract" for g in EXCLUDE_PERSG}}
     rows_p += [(P_E0 + j, "Employee group" + (f" – {_eeg_name[g]}" if g in _eeg_name else ""), g,
                 "Exclude" if g in (set(KNOWN_PERSG) | EXCLUDE_PERSG) else "Include") for j, g in enumerate(_eeg_vals)]
@@ -1263,11 +1262,11 @@ def write_dashboard(xw, active_scope):
         ws[f"{c_}{P_E1 + 2}"].border = Border(bottom=rule)
     for lab, rr in P_TXT:
         put(f"M{rr}", lab, 10)
-        c = put(f"N{rr}", "All", 10, True, h="center")
+        c = put(f"N{rr}", "Exclude these" if lab == "Controlling area" and _kok_vals else "All", 10, True, h="center")
         c.fill = yellow
         c.border = Border(left=card_side, right=card_side, top=card_side, bottom=card_side)
         dv2.add(f"N{rr}")
-        c = put(f"O{rr}", None, 10)
+        c = put(f"O{rr}", ", ".join(_kok_vals) if lab == "Controlling area" and _kok_vals else None, 10)
         merge(f"O{rr}:R{rr}")
         c.fill = yellow
         c.number_format = "@"
@@ -1278,7 +1277,7 @@ def write_dashboard(xw, active_scope):
     pe = P_END + 2
     put(f"M{pe}", "Employees in this view", 9, color=MUTED)
     put(f"O{pe}", f"={G_ALL}", 10, True, fmt="#,##0", h="center")
-    put(f"M{pe + 1}", f"Default: exclude IS PERNRs, controlling area {'/'.join(_kok_vals)} and EE groups "
+    put(f"M{pe + 1}", f"Default: exclude IS PERNRs, controlling area {', '.join(_kok_vals)} and EE groups "
                       f"{', '.join(sorted(set(KNOWN_PERSG) | EXCLUDE_PERSG))}.", 8, color=MUTED)
     put(f"M{pe + 2}", "Section A and the sheet 'Summary' stay fixed. Excluded / IS people have no cause analysed.",
         8, color=MUTED)
