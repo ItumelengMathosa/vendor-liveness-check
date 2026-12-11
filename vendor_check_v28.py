@@ -880,7 +880,29 @@ def write_dashboard(xw, active_scope):
         "EE group": ms["EE group"].astype(str).replace({"": "(blank)", "nan": "(blank)", "None": "(blank)"}).values
                     if "EE group" in ms else "(blank)",
         "Requirement group": ms["Requirement group"].values if "Requirement group" in ms else REQ_MAIN,
+        # v28g: filter columns (P-S) and the Live-filter flag (T) the Dashboard counts on
+        "EE subgroup": ms["EE subgroup"].astype(str).values if "EE subgroup" in ms else "",
+        "Controlling area": ms["Controlling area"].astype(str).values if "Controlling area" in ms else "",
+        "Cost center": ms["Cost center"].astype(str).values if "Cost center" in ms else "",
+        "IS PERNR (BMHR/BM51)": ms["IS PERNR (BMHR/BM51)"].values if "IS PERNR (BMHR/BM51)" in ms else "No",
     })
+    # live filter panel on the Dashboard (cells fixed here so the formulas can point at them)
+    _eeg_vals = sorted(set(det["EE group"]) | set(active_scope["EE group"].astype(str)
+                       .replace({"": "(blank)", "nan": "(blank)", "None": "(blank)"}) if "EE group" in active_scope
+                       else set(det["EE group"])), key=lambda x: (len(x), x))
+    _kok_vals = sorted(EXCLUDE_KOKRS)
+    P_IS = 13                                           # row of the IS PERNR switch (column O)
+    P_K0, P_K1 = P_IS + 1, P_IS + len(_kok_vals)        # controlling-area rows
+    P_E0, P_E1 = P_K1 + 1, P_K1 + len(_eeg_vals)        # EE-group rows
+
+    def inview(r, e, k, i):
+        """Excel formula: 1 if the row is in the current Live-filter view, else 0."""
+        D = "Dashboard!"
+        return (f'=IF(AND(OR({i}{r}<>"Yes",{D}$O${P_IS}="Include"),'
+                f'IFERROR(INDEX({D}$O${P_K0}:$O${P_K1},MATCH({k}{r},{D}$N${P_K0}:$N${P_K1},0)),"Include")="Include",'
+                f'IFERROR(INDEX({D}$O${P_E0}:$O${P_E1},MATCH({e}{r},{D}$N${P_E0}:$N${P_E1},0)),"Include")="Include"),1,0)')
+    det["In current view (Dashboard filters)"] = [inview(r, "N", "Q", "S") for r in range(2, len(det) + 2)]
+    LEGEND_COLS.setdefault(DETAIL, {})[det.columns.get_loc("In current view (Dashboard filters)") + 1] = 14
     write_df(xw, det, DETAIL)
     det_all = det
     det = det_all[det_all["Requirement group"] == REQ_MAIN]          # v27: sections 1-7 count the main group
@@ -923,6 +945,19 @@ def write_dashboard(xw, active_scope):
     xw.sheets["Notes & Method"].sheet_state = "hidden"
     xw.sheets["Notes & Method"].column_dimensions["A"].width = 120
 
+    # ---- v28g: hidden 'live_pop' – active employees per filter combination and vendor status
+    _rep = {"": "(blank)", "nan": "(blank)", "None": "(blank)"}
+    _pop = pd.DataFrame({
+        "EE group": active_scope["EE group"].astype(str).replace(_rep) if "EE group" in active_scope else "(blank)",
+        "Controlling area": active_scope["Controlling area"].astype(str) if "Controlling area" in active_scope else "",
+        "IS PERNR": active_scope["IS PERNR (BMHR/BM51)"] if "IS PERNR (BMHR/BM51)" in active_scope else "No",
+        "Vendor status": active_scope["Vendor status"].astype(str)})
+    _pop = _pop.groupby(list(_pop.columns)).size().reset_index(name="Employees")
+    _pop["In view"] = [inview(r, "A", "B", "C") for r in range(2, len(_pop) + 2)]
+    _pop.to_excel(xw, sheet_name="live_pop", index=False)
+    xw.sheets["live_pop"].sheet_state = "hidden"
+    LP = "live_pop!"
+
     # ---- Dashboard
     ws = xw.book.create_sheet("Dashboard")
     xw.sheets["Dashboard"] = ws
@@ -933,8 +968,9 @@ def write_dashboard(xw, active_scope):
         ws.column_dimensions[col].width = w
     Q = f"'{DETAIL}'!"
     COL = {"cocd": Q + "$C:$C", "ctry": Q + "$D:$D", "vstat": Q + "$E:$E", "cstat": Q + "$F:$F",
-           "group": Q + "$J:$J", "issue": Q + "$K:$K", "eeg": Q + "$N:$N", "req": Q + "$O:$O"}
-    MAINC = f',{COL["req"]},"{REQ_MAIN}"'                         # v27: main-group criterion
+           "group": Q + "$J:$J", "issue": Q + "$K:$K", "eeg": Q + "$N:$N", "req": Q + "$O:$O",
+           "view": Q + "$T:$T"}
+    MAINC = f',{COL["view"]},1'                                   # v28g: rows in the current Live-filter view
 
     def put(cell, value, size=10, bold=False, color=INK, fmt=None, h=None, v=None):
         c = ws[cell]
@@ -951,21 +987,21 @@ def write_dashboard(xw, active_scope):
 
     put("B2", "Vendor Liveness - Missing Employee Vendors (E1P)", 16, True)
     ws.row_dimensions[2].height = 24.6
-    put("B3", f"Run {TODAY:%d.%m.%Y} - live ITT company codes, active employees. Section A covers every group; "
-              f"the cards and sections B and 1-7 count the main group only (EE groups other than "
-              f"{', '.join(sorted(KNOWN_PERSG))}; EE group 9, controlling area SLB8 and IS PERNRs left out). "
-              f"Exact population and all filters: sheet 'Summary', columns E-I."
+    put("B3", f"Run {TODAY:%d.%m.%Y} - live ITT company codes, active employees. Section A covers every group "
+              f"(fixed). The cards and sections B and 1-7 follow the LIVE FILTERS on the right (column O); the "
+              f"default is the main group (EE groups {', '.join(sorted(set(KNOWN_PERSG) | EXCLUDE_PERSG))}, controlling "
+              f"area {'/'.join(sorted(EXCLUDE_KOKRS))} and IS PERNRs excluded). Population rules: sheet 'Summary'."
               + ("" if team_data else " No team SM35 findings in this run, so every missing vendor shows as "
                                        "'Not attempted'."), 9, color=MUTED)
 
     # section 1: vendor status of all active in-scope employees (values)
     order = ["OK", "Missing – no employee vendor at all", "Multiple vendors in company code",
              "Vendor only in other company code(s)"]
-    _main = active_scope[active_scope["Requirement group"] == REQ_MAIN] if "Requirement group" in active_scope else active_scope
-    vc = _main["Vendor status"].astype(str).value_counts()
-    blocked = int(vc[[k for k in vc.index if k.startswith("Vendor exists but")]].sum())
-    status_rows = [(k, int(vc.get(k, 0))) for k in order] + [("Vendor exists but blocked / flagged for deletion", blocked)]
-    status_rows += [(k, int(n)) for k, n in vc.items() if k not in order and not k.startswith("Vendor exists but")]
+    vc = active_scope["Vendor status"].astype(str).value_counts()
+    _sum = lambda crit: f'=SUMIFS({LP}$E:$E,{LP}$D:$D,"{crit}",{LP}$F:$F,1)'
+    status_rows = [(k, _sum(k)) for k in order] + [("Vendor exists but blocked / flagged for deletion",
+                                                   _sum("Vendor exists but*"))]
+    status_rows += [(k, _sum(k)) for k, n in vc.items() if k not in order and not k.startswith("Vendor exists but")]
 
     def section(r, title):
         put(f"B{r}", title, 12, True)
@@ -1015,12 +1051,12 @@ def write_dashboard(xw, active_scope):
                       "analysed. EE group codes are People Connect's (rule M0240) – confirm in H1P T501T.", 8, color=MUTED)
 
     r = ta + 4
-    section(r, "B. Main group - missing vendors by EE group")
+    section(r, "B. Current view - missing vendors by EE group")
     header(r + 1, [(f"B{r + 1}:F{r + 1}", "EE group", "left"), (f"G{r + 1}", "Missing", "right"),
                    (f"H{r + 1}", "Not attempted", "right"), (f"I{r + 1}", "Failed", "right"),
                    (f"J{r + 1}", "% of missing", "right")])
     fb = r + 2
-    eegs = list(det["EE group"].value_counts().index)
+    eegs = list(det_all["EE group"].value_counts().index)
     if not eegs:
         put(f"B{fb}", "None in this run", 10, color=MUTED, v="center")
     for i, g in enumerate(eegs):
@@ -1028,16 +1064,16 @@ def write_dashboard(xw, active_scope):
         body(fb + i, str(g), [("G", f'=COUNTIFS({COL["vstat"]},"Missing*",{crit})', "#,##0"),
                               ("H", f'=COUNTIFS({COL["cstat"]},"Not attempted",{crit})', "#,##0"),
                               ("I", f'=COUNTIFS({COL["cstat"]},"Unsuccessful",{crit})', "#,##0"),
-                              ("J", f"=IFERROR(G{fb + i}/I${fa},0)", "0.0%")])
+                              ("J", f"=IFERROR(G{fb + i}/G${fb + max(len(eegs), 1)},0)", "0.0%")])
     tb = fb + max(len(eegs), 1)
     if eegs:
-        body(tb, "Total main group", [("G", f"=SUM(G{fb}:G{tb - 1})", "#,##0"), ("H", f"=SUM(H{fb}:H{tb - 1})", "#,##0"),
-                                      ("I", f"=SUM(I{fb}:I{tb - 1})", "#,##0"),
-                                      ("J", f"=IFERROR(G{tb}/I${fa},0)", "0.0%")], bold=True)
+        body(tb, "Total current view", [("G", f"=SUM(G{fb}:G{tb - 1})", "#,##0"), ("H", f"=SUM(H{fb}:H{tb - 1})", "#,##0"),
+                                        ("I", f"=SUM(I{fb}:I{tb - 1})", "#,##0"),
+                                        ("J", f"=IFERROR(G{tb}/G{tb},0)", "0.0%")], bold=True)
     put(f"B{tb + 1}", "Filter 'Missing Vendors Detail' on Requirement group / EE group to see the people.", 8, color=MUTED)
 
     r = tb + 4
-    section(r, "1. Overall vendor status - main group (active in-scope employees)")
+    section(r, "1. Overall vendor status - current view (active in-scope employees)")
     header(r + 1, [(f"B{r + 1}:F{r + 1}", "Vendor status", "left"), (f"G{r + 1}", "Employees", "right"),
                    (f"H{r + 1}", "% of total", "right")])
     first = r + 2
@@ -1082,7 +1118,7 @@ def write_dashboard(xw, active_scope):
 
     def ranked(status_key, catalogue):
         """(issue, group) pairs: catalogue first, then anything else seen; sorted by rows in this run."""
-        sub = det[det["Creation status"] == status_key]
+        sub = det_all[det_all["Creation status"] == status_key]
         seen = sub.groupby(["Specific issue", "Issue group"]).size()
         return [p for p, n in seen.sort_values(ascending=False).items() if n > 0]
 
@@ -1099,7 +1135,7 @@ def write_dashboard(xw, active_scope):
     section(r, "4. Failures by issue group")
     header(r + 1, [(f"B{r + 1}:F{r + 1}", "Issue group", "left"), (f"G{r + 1}", "Failures", "right"),
                    (f"H{r + 1}", "% of failed", "right")])
-    groups = list(det[det["Creation status"] == "Unsuccessful"]["Issue group"].value_counts().index)
+    groups = list(det_all[det_all["Creation status"] == "Unsuccessful"]["Issue group"].value_counts().index)
     f4 = r + 2
     if not groups:
         put(f"B{f4}", "No failed creations in this run", 10, color=MUTED, v="center")
@@ -1112,7 +1148,7 @@ def write_dashboard(xw, active_scope):
     r = end4 + 2
     section(r, "5. Failures by country")
     header(r + 1, [(f"B{r + 1}:F{r + 1}", "Country", "left"), (f"G{r + 1}", "Failures", "right")])
-    fails = det[det["Creation status"] == "Unsuccessful"]["Country"].value_counts()
+    fails = det_all[det_all["Creation status"] == "Unsuccessful"]["Country"].value_counts()
     f5 = r + 2
     if not len(fails):
         put(f"B{f5}", "No failed creations in this run", 10, color=MUTED, v="center")
@@ -1132,7 +1168,7 @@ def write_dashboard(xw, active_scope):
 
     # section 7: company codes with the most missing vendors (top 15)
     r = tot6 + 3
-    section(r, "7. Company codes with the most missing vendors (top 15)")
+    section(r, "7. Company codes with the most missing vendors (top 15 of the main group; counts follow the filters)")
     header(r + 2, [(f"B{r + 2}:F{r + 2}", "Company code", "left"), (f"G{r + 2}:H{r + 2}", "Country", "left"),
                    (f"I{r + 2}", "Missing", "right"), (f"J{r + 2}", "% of missing", "right")])
     top = det.groupby(["Company code", "Country"]).size().sort_values(ascending=False).head(15)
@@ -1146,7 +1182,7 @@ def write_dashboard(xw, active_scope):
     end7 = f7 + max(len(top), 1)
 
     # KPI cards (rows 5-7)
-    cards = [("B", "C", "Active employees – main group", f"={G_ALL}", "all vendor statuses", INK),
+    cards = [("B", "C", "Active employees – current view", f"={G_ALL}", "all vendor statuses", INK),
              ("D", "E", "Missing in E1P", f'=COUNTIFS({COL["vstat"]},"Missing*"{MAINC})',
               f'=TEXT(IFERROR(D6/{G_ALL},0),"0.0%")&" of in-scope"', INK),
              ("F", "G", "Creation attempted", f'=COUNTIFS({COL["cstat"]},"Successful"{MAINC})+COUNTIFS({COL["cstat"]},"Unsuccessful"{MAINC})',
@@ -1166,12 +1202,45 @@ def write_dashboard(xw, active_scope):
                                            bottom=card_side if bot_b else None)
     ws.row_dimensions[6].height = 34.05
 
+    # v28g: LIVE FILTERS panel (M:O) – pick Include / Exclude, every formula on the page follows
+    from openpyxl.worksheet.datavalidation import DataValidation
+    yellow = PatternFill("solid", fgColor="FFF2CC")
+    for col, w in (("M", 34), ("N", 10), ("O", 14)):
+        ws.column_dimensions[col].width = w
+    put("M9", "LIVE FILTERS", 12, True)
+    put("M10", "Change the yellow cells (Include / Exclude) – the cards and sections B, 1-7 follow.", 8, color=MUTED)
+    put("M11", "Defaults = main group.", 8, color=MUTED)
+    for c_, t_ in (("M12", "Filter"), ("N12", "Value"), ("O12", "In the numbers?")):
+        put(c_, t_, 9, True, MUTED)
+        ws[c_].border = Border(bottom=rule)
+    dv = DataValidation(type="list", formula1='"Include,Exclude"', allow_blank=False)
+    ws.add_data_validation(dv)
+    rows_p = [(P_IS, "IS PERNRs (BMHR / BM51)", "Yes", "Exclude")]
+    rows_p += [(P_K0 + j, "Controlling area", k, "Exclude") for j, k in enumerate(_kok_vals)]
+    _eeg_name = {**KNOWN_PERSG, **{g: "External/Contract" for g in EXCLUDE_PERSG}}
+    rows_p += [(P_E0 + j, "Employee group" + (f" – {_eeg_name[g]}" if g in _eeg_name else ""), g,
+                "Exclude" if g in (set(KNOWN_PERSG) | EXCLUDE_PERSG) else "Include") for j, g in enumerate(_eeg_vals)]
+    for rr, lab, val, dflt in rows_p:
+        put(f"M{rr}", lab, 10)
+        put(f"N{rr}", str(val), 10, h="center")
+        c = put(f"O{rr}", dflt, 10, True, h="center")
+        c.fill = yellow
+        c.border = Border(left=card_side, right=card_side, top=card_side, bottom=card_side)
+        dv.add(f"O{rr}")
+    pe = P_E1 + 2
+    put(f"M{pe}", "Employees in this view", 9, color=MUTED)
+    put(f"O{pe}", f"={G_ALL}", 10, True, fmt="#,##0", h="center")
+    put(f"M{pe + 1}", f"Default: exclude IS PERNRs, controlling area {'/'.join(_kok_vals)} and EE groups "
+                      f"{', '.join(sorted(set(KNOWN_PERSG) | EXCLUDE_PERSG))}.", 8, color=MUTED)
+    put(f"M{pe + 2}", "Section A and the sheet 'Summary' stay fixed. Excluded / IS people have no cause analysed.",
+        8, color=MUTED)
+
     # charts: data on hidden 'chart_data' (labels as text, counts linked to the Dashboard cells)
     def rich(sz, bold=None, color=None):
         cp = CharacterProperties(sz=sz, b=bold, solidFill=color)
         return RichText(bodyPr=RichTextProperties(), p=[Paragraph(pPr=ParagraphProperties(defRPr=cp), endParaRPr=cp)])
 
-    chart_end = [0]
+    chart_end = [P_E1 + 6]                                      # v28g: charts start below the Live filters
 
     def bar_chart(title, rows, val_col, anchor, cd_row):
         row0 = max(int(anchor[1:]), chart_end[0] + 2)
@@ -1451,6 +1520,13 @@ def run(folder: Path):
     else:
         _k = p1.loc[emp.index, c_kokrs].astype(str).str.strip().str.upper()
     _g = p1.loc[emp.index, c_persg].astype(str).str.strip().str.upper()
+    # v28g: controlling area and cost centre for every employee – filter columns on the detail sheet
+    KOKRS_OF = dict(zip(emp["PERNR"], _k))
+    _cc = pick(p1, "kostl", required=False)
+    KOSTL_OF = (dict(zip(emp["PERNR"], p1.loc[emp.index, _cc].astype(str).str.strip().replace("nan", "")))
+                if _cc else {})
+    if not _cc:
+        print("NOTE: H1P PA0001 has no Cost Center (KOSTL) column – the 'Cost center' column will be empty")
     _why = pd.Series("", index=emp.index)
     _why[_k.isin(EXCLUDE_KOKRS)] = "controlling area " + _k
     _why[_g.isin(EXCLUDE_PERSG)] = (_why + ", ").where(_why != "", "") + "employee group " + _g
@@ -2356,6 +2432,11 @@ def run(folder: Path):
         })
         full_scope = pd.concat([active_scope, extra], ignore_index=True)[active_scope.columns].fillna("")
         full_scope = full_scope.sort_values(["Requirement group", "Vendor status", "PERNR"], kind="stable")
+        # v28g: every field the population can be filtered on, as plain columns
+        _is = emp_all.drop_duplicates("PERNR", keep="last").set_index("PERNR")["IS"]
+        full_scope["Controlling area"] = full_scope["PERNR"].map(KOKRS_OF).fillna("")
+        full_scope["Cost center"] = full_scope["PERNR"].map(KOSTL_OF).fillna("")
+        full_scope["IS PERNR (BMHR/BM51)"] = full_scope["PERNR"].map(_is).map({True: "Yes", False: "No"}).fillna("No")
         print("Full list (all active live employees): %d | %s"
               % (len(full_scope), full_scope["Requirement group"].value_counts().to_dict()))
 
