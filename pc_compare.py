@@ -215,9 +215,17 @@ def main():
     pc["W"] = pc["worker"].map(V.norm_pernr)
     h1p_pernrs = set(g["PERNR"]) | set(asg)
     wrows = pc[pc["W"].isin(h1p_pernrs)]
-    worker_of = {}
+    worker_of, via_gin = {}, set()
     for gn, w in zip(wrows["GIN"].tolist(), wrows["W"].tolist()):
         worker_of.setdefault(gn, set()).add(w)
+    # v3: for part of PC the 'worker' value is the GIN, not the PERNR (proven: 36,040 of 36,508 unmatched worker
+    # IDs are H1P PA0709 GINs). Link those through PA0709 GIN -> PERNRs.
+    grows = pc[(pc["W"] != "") & ~pc["W"].isin(h1p_pernrs) & pc["W"].isin(set(pernrs_of))]
+    for gn, w in zip(grows["GIN"].tolist(), grows["W"].tolist()):
+        worker_of.setdefault(gn, set()).update(pernrs_of[w])
+        via_gin.add(gn)
+    print(f"   PC persons linked via worker = PERNR: {wrows['GIN'].nunique():,} | via worker = GIN (PA0709): "
+          f"{len(via_gin):,}")
     any_worker = set(pc.loc[pc["W"] != "", "GIN"])
     gin_of_pernr = dict(zip(g["PERNR"], g["GIN"]))
     h1p_cocds = set(a["CoCd"]) - {""}                    # company codes H1P has employees in today
@@ -253,7 +261,8 @@ def main():
     for gin, cocd in persons.itertuples(index=False):
         wp = sorted(worker_of.get(gin, ()))
         pern = wp or pernrs_of.get(gin, [])
-        how = "PC worker = H1P PERNR" if wp else ("PC Person Id = H1P GIN" if pern else "")
+        how = (("PC worker = H1P GIN (PA0709)" if gin in via_gin else "PC worker = H1P PERNR") if wp
+               else ("PC Person Id = H1P GIN" if pern else ""))
         cur_asg = {p: asg[p] for p in pern if p in asg}
         same_cc = [p for p, (c, _, _) in cur_asg.items() if c == cocd.upper()]
         pernr = same_cc[0] if same_cc else (next(iter(cur_asg)) if cur_asg else "")
@@ -270,6 +279,8 @@ def main():
             res = "1x Can't be linked – no worker ID on the PC rows (no payment info in the export)"
         elif not cur_asg:
             res = "2 No current H1P assignment (PA0001 valid today)"
+        elif not same_cc and h_cc == "NONL":
+            res = "3n H1P company code is NONL (PC has a real company code)"
         elif not same_cc:
             res = "3 Company code differs PC vs H1P"
         elif pc_eeg and h_eeg and h_eeg not in pc_eeg.split("/"):
@@ -334,7 +345,7 @@ def main():
         ("Population – known (EE group 1/2)", int((out['Requirement group'] == 'Known – EE group 1 / 2').sum())),
         ("Population – excluded (EE group 9 / SLB8)", int(out['Requirement group'].str.startswith('Excluded').sum())),
         ("Out of scope – company code not in H1P", int(out['Requirement group'].str.startswith('Out of scope').sum())),
-        ("Match key", "PC worker ID = H1P PERNR (a person's PERNRs come from the worker IDs on their PC rows); "
+        ("Match key", "PC worker ID = H1P PERNR, or PC worker ID = H1P GIN (PA0709) – both occur in PC; "
                       "if a person has no worker ID, PC Person Id = H1P PA0709 GIN is tried. Neither: result 1x."),
         ("Bank compared", f"PC Standard Pay Type = {EXPENSE_PAY_TYPE}, record valid today, vs H1P IT0009 subtype "
                           f"{H1P_SUBTY} valid today. Fields: account number, bank key (PC Routing Number or Bank "
@@ -346,9 +357,9 @@ def main():
 
     # ---------------- v3 diagnostics: facts behind the two big results (codes / shapes only, no personal data)
     diag = []
-    r3 = main_[main_["Result (first break)"].str.startswith("3 ")]
+    r3 = main_[main_["Result (first break)"].str.match(r"^3n? ")]
     if len(r3):
-        ok_ids = set(out.loc[~out["Result (first break)"].str.match(r"^(1|1x|2|3) "), "PC Person Id"])
+        ok_ids = set(out.loc[~out["Result (first break)"].str.match(r"^(1|1x|2|3|3n) "), "PC Person Id"])
         diag.append(("Result 3: rows whose person ALSO has a matching PC row (other company code = history / "
                      "second employment in PC)", int(r3["PC Person Id"].isin(ok_ids).sum())))
         diag.append(("Result 3: rows whose person has NO matching PC row", int((~r3["PC Person Id"].isin(ok_ids)).sum())))
@@ -393,7 +404,10 @@ def main():
                                    "Not a finding – needs a PC export with the worker / user ID on every row."),
             ("2 No current H1P assignment", "PERNR exists but no PA0001 record valid today (hire / transfer not "
                                             "replicated yet, or ended in H1P)."),
-            ("3 Company code differs", "None of the person's PERNRs has the PC company code in H1P PA0001 today."),
+            ("3n H1P company code NONL", "The person's H1P PA0001 today has company code NONL while PC has a real "
+                                         "company code. Shown separately because it is one pattern."),
+            ("3 Company code differs", "None of the person's PERNRs has the PC company code in H1P PA0001 today "
+                                       "(and H1P is not NONL)."),
             ("4 EE group differs", "PC Employee Group <> H1P PA0001-PERSG."),
             ("5 Expense bank in PC, not in H1P", f"PC has a {EXPENSE_PAY_TYPE} payment record, H1P has no IT0009 "
                                                   f"subtype {H1P_SUBTY} valid today – no vendor will be created (6b)."),
