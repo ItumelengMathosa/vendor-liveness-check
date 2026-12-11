@@ -23,7 +23,8 @@ H1P_PA0709, H1P_PA0001, H1P_PA0009 (and optionally E1P_PA0009). No account numbe
 written out: only 'same / differs', and for differences the last 4 characters + length.
 
 Run:  python3 pc_compare.py ~/Documents/VendorData [--pc <file name>] [--no-cache]
-Out:  PC_vs_H1P_<date>.xlsx in the same folder.
+Out:  PC_vs_H1P_<date>.xlsx (every row) and PC_vs_H1P_<date>_LIGHT.xlsx (only rows that differ – to share).
+      --full-only / --light-only to write just one.
 """
 import re
 import sys
@@ -431,7 +432,8 @@ def main():
     # v4: the chain PC -> H1P -> E1P in one filterable sheet + stage counts
     chain_cols = ["Where it differs", "Result (first break)", "H1P vs E1P", "Requirement group", "PC Person Id",
                   "H1P PERNR used", "PC company code", "H1P company code", "E1P company code", "PC EE group",
-                  "H1P EE group", "E1P IT0009 sub 2 vs H1P", "Account number (masked)", "Matched via"]
+                  "H1P EE group", "H1P controlling area", "E1P IT0009 sub 2 vs H1P", "Account number (masked)",
+                  "Matched via", "H1P PERNR(s)", "H1P GIN"]
     chain = out[chain_cols].rename(columns={"Result (first break)": "PC vs H1P",
                                             "E1P IT0009 sub 2 vs H1P": "Bank H1P vs E1P (IT0009 sub 2)"})
     order = ["PC → H1P differs", "H1P company code NONL (to confirm)", "H1P → E1P differs", "PC has no expense bank (rest agrees)",
@@ -445,63 +447,71 @@ def main():
                          "(PA0001, PA0009). PC is the source system; H1P is fed from PC (BIB); E1P from H1P (ALE)."),
         ("What is compared", "PC → H1P: person found, company code, EE group, expense bank (PC EXPENSES = IT0009 "
                              "subtype 2). H1P → E1P: person found, company code, IT0009 subtype 2."),
-        ("How to use", "Sheet 'PC → H1P → E1P': filter 'Where it differs' for the step, then 'PC vs H1P' or "
-                       "'H1P vs E1P' for the detail. Account numbers are masked."),
+        ("How to use", "Sheet 'PC → H1P → E1P': filter 'Where it differs' for the step, then the column 'PC vs H1P' "
+                       "or 'H1P vs E1P' for the detail. Account numbers are masked."),
     ], columns=["About this comparison", ""])
     print("\nWhere the chain differs – MAIN group:")
     print(stages.to_string(index=False))
-    outf = folder / f"PC_vs_H1P_{TODAY:%Y%m%d}.xlsx"
-    with pd.ExcelWriter(outf, engine="openpyxl") as xw:
-        about.to_excel(xw, sheet_name="Summary", index=False)
-        stages.to_excel(xw, sheet_name="Summary", index=False, startrow=len(about) + 2)
-        r0 = len(about) + len(stages) + 5
-        pop.to_excel(xw, sheet_name="Summary", index=False, startrow=r0)
-        by.to_excel(xw, sheet_name="Summary", index=False, startrow=r0 + len(pop) + 3)
-        if diag:
-            pd.DataFrame(diag, columns=["Diagnostic (main group)", "Value"]).to_excel(
-                xw, sheet_name="Summary", index=False, startrow=r0 + len(pop) + len(by) + 7)
-        chain.to_excel(xw, sheet_name="PC → H1P → E1P", index=False)
-        out.to_excel(xw, sheet_name="PC vs H1P", index=False)
-        legend = pd.DataFrame([
-            ("0 Company code not in H1P", "The PC company code has no employees in H1P today – it is run in another "
-                                          "HR system. Out of scope for this comparison."),
-            ("1 Not in H1P", "The person's PC worker ID is not a PERNR in H1P. Replication (BIB) – fix in the "
-                             "People Connect → H1P integration, not a vendor issue."),
-            ("1x Can't be linked", "No worker ID on any of the person's PC rows (rows without payment info carry none) "
-                                   "and the PC Person Id is not an H1P GIN, so they can't be matched from this export. "
-                                   "Not a finding – needs a PC export with the worker / user ID on every row."),
-            ("2 No current H1P assignment", "PERNR exists but no PA0001 record valid today (hire / transfer not "
-                                            "replicated yet, or ended in H1P)."),
-            ("3n H1P company code NONL", "The person's H1P PA0001 today has company code NONL while PC has a real "
-                                         "company code. Shown separately because it is one pattern."),
-            ("3 Company code differs", "None of the person's PERNRs has the PC company code in H1P PA0001 today "
-                                       "(and H1P is not NONL)."),
-            ("4 EE group differs", "PC Employee Group <> H1P PA0001-PERSG."),
-            ("5 Expense bank in PC, not in H1P", f"PC has a {EXPENSE_PAY_TYPE} payment record, H1P has no IT0009 "
-                                                  f"subtype {H1P_SUBTY} valid today – no vendor will be created (6b)."),
-            ("6 Expense bank differs", "Listed fields differ between PC and H1P (masked). Usually a PC change not "
-                                       "yet replicated."),
-            ("7 No expense bank details in PC", "Source gap – the employee has no expense bank details in People "
-                                                "Connect, so H1P/E1P can't have them either."),
-            ("OK Same", "PC and H1P agree on all compared fields."),
-            ("E1P IT0009 sub 2 vs H1P", "Next step of the chain: does E1P's copy match H1P (HRMD_A replication)."),
-        ], columns=["Result", "Meaning"])
-        legend.to_excel(xw, sheet_name="Legend", index=False)
-        for ws in xw.book.worksheets:
-            ws.freeze_panes = "A2"
-            if ws.title in ("PC → H1P → E1P", "PC vs H1P"):
-                ws.auto_filter.ref = ws.dimensions
-            for c in ws.columns:
-                ws.column_dimensions[c[0].column_letter].width = 28
-        xw.book["Summary"].column_dimensions["B"].width = 110
-        xw.book["Legend"].column_dimensions["B"].width = 110
+    # v5: one detail sheet (the chain); FULL = every row, LIGHT = only rows that differ (to share)
+    chain_full = chain
+    for light in [m for m, on in ((False, "--light-only" not in sys.argv), (True, "--full-only" not in sys.argv)) if on]:
+        chain = chain_full[chain_full["Where it differs"].isin(["PC → H1P differs", "H1P → E1P differs"])] \
+            if light else chain_full
+        about_ = about if not light else pd.concat([about, pd.DataFrame([("LIGHT VERSION", "Only rows where PC → H1P "
+            "or H1P → E1P differs. NONL, no-bank-in-PC, all-agree and not-assessed rows are counted below but "
+            "not listed – see the workbook without _LIGHT.")], columns=about.columns)], ignore_index=True)
+        outf = folder / f"PC_vs_H1P_{TODAY:%Y%m%d}{'_LIGHT' if light else ''}.xlsx"
+        with pd.ExcelWriter(outf, engine="openpyxl") as xw:
+            about_.to_excel(xw, sheet_name="Summary", index=False)
+            stages.to_excel(xw, sheet_name="Summary", index=False, startrow=len(about_) + 2)
+            r0 = len(about_) + len(stages) + 5
+            pop.to_excel(xw, sheet_name="Summary", index=False, startrow=r0)
+            by.to_excel(xw, sheet_name="Summary", index=False, startrow=r0 + len(pop) + 3)
+            if diag:
+                pd.DataFrame(diag, columns=["Diagnostic (main group)", "Value"]).to_excel(
+                    xw, sheet_name="Summary", index=False, startrow=r0 + len(pop) + len(by) + 7)
+            chain.to_excel(xw, sheet_name="PC → H1P → E1P", index=False)
+            legend = pd.DataFrame([
+                ("0 Company code not in H1P", "The PC company code has no employees in H1P today – it is run in another "
+                                              "HR system. Out of scope for this comparison."),
+                ("1 Not in H1P", "The person's PC worker ID is not a PERNR in H1P. Replication (BIB) – fix in the "
+                                 "People Connect → H1P integration, not a vendor issue."),
+                ("1x Can't be linked", "No worker ID on any of the person's PC rows (rows without payment info carry none) "
+                                       "and the PC Person Id is not an H1P GIN, so they can't be matched from this export. "
+                                       "Not a finding – needs a PC export with the worker / user ID on every row."),
+                ("2 No current H1P assignment", "PERNR exists but no PA0001 record valid today (hire / transfer not "
+                                                "replicated yet, or ended in H1P)."),
+                ("3n H1P company code NONL", "The person's H1P PA0001 today has company code NONL while PC has a real "
+                                             "company code. Shown separately because it is one pattern."),
+                ("3 Company code differs", "None of the person's PERNRs has the PC company code in H1P PA0001 today "
+                                           "(and H1P is not NONL)."),
+                ("4 EE group differs", "PC Employee Group <> H1P PA0001-PERSG."),
+                ("5 Expense bank in PC, not in H1P", f"PC has a {EXPENSE_PAY_TYPE} payment record, H1P has no IT0009 "
+                                                      f"subtype {H1P_SUBTY} valid today – no vendor will be created (6b)."),
+                ("6 Expense bank differs", "Listed fields differ between PC and H1P (masked). Usually a PC change not "
+                                           "yet replicated."),
+                ("7 No expense bank details in PC", "Source gap – the employee has no expense bank details in People "
+                                                    "Connect, so H1P/E1P can't have them either."),
+                ("OK Same", "PC and H1P agree on all compared fields."),
+                ("E1P IT0009 sub 2 vs H1P", "Next step of the chain: does E1P's copy match H1P (HRMD_A replication)."),
+            ], columns=["Result", "Meaning"])
+            legend.to_excel(xw, sheet_name="Legend", index=False)
+            for ws in xw.book.worksheets:
+                ws.freeze_panes = "A2"
+                if ws.title == "PC → H1P → E1P":
+                    ws.auto_filter.ref = ws.dimensions
+                for c in ws.columns:
+                    ws.column_dimensions[c[0].column_letter].width = 28
+            xw.book["Summary"].column_dimensions["B"].width = 110
+            xw.book["Legend"].column_dimensions["B"].width = 110
+        print(f"Saved: {outf.name}  ({len(chain):,} detail rows)")
     print("\nRequirement groups:")
     print(out["Requirement group"].value_counts().to_string())
     print("\nResult (first break) – MAIN group only (the numbers to report):")
     print(main_["Result (first break)"].value_counts().to_string())
     print("\nResult (first break) – all groups:")
     print(out["Result (first break)"].value_counts().to_string())
-    print(f"\nDone: {outf}")
+    print(f"\nDone: {folder}")
 
 
 if __name__ == "__main__":

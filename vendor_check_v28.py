@@ -25,7 +25,8 @@ The file name decides what a file is (the name only has to CONTAIN the key):
   An LFB1 file without 'e1p' in its name (e.g. H1P_LFB1) is ignored with a warning.
 
 Run:   python3 vendor_check_v28.py  "<folder with the extracts>"   [--no-cache]
-Out:   Vendor_Liveness_Check_<date>_v28.xlsx in the same folder.
+Out:   Vendor_Liveness_Check_<date>_v28.xlsx (full) and ..._v28_LIGHT.xlsx (issues only – to share).
+       --full-only / --light-only to write just one.
 Needs: Python 3 with pandas and openpyxl  (pip install pandas openpyxl)
 
 v20 (28 Nov 2026): same results as v19 (checked cell by cell), about 4x faster on large extracts:
@@ -2674,489 +2675,518 @@ def run(folder: Path):
     summary["How it was found"] = summary["Item"].map(how_found)
 
     PROG.step("Writing the Excel workbook")
-    out = folder / f"Vendor_Liveness_Check_{TODAY:%Y%m%d}_v28.xlsx"
-    with pd.ExcelWriter(out, engine="openpyxl") as xw:
-        write_df(xw, summary, "Summary")
-        PROG.note("sheet 'Summary': %s rows" % format(len(summary), ","))
-        from openpyxl.styles import Alignment as _Al
-        _ws = xw.sheets["Summary"]
-        _ws.column_dimensions["A"].width, _ws.column_dimensions["B"].width = 60, 25
-        _ws.column_dimensions["C"].width = 100
-        # v28: population used for the numbers, and the filters that could be used
-        _r = add_block(_ws, 5, 1, ["Step", "Population used for these numbers", "Rule (extract / field)",
-                                   "Employees left", "Removed at this step"],
-                       [(a, b, c, d, e) for a, b, c, d, e in POP_STEPS])
-        add_block(_ws, 5, _r, ["Possible population filter", "In this run", "Note"],
-                  [(a, b, c) for a, b, c in POP_OPTIONS],
-                  intro=("Which filters are applied?", "Every filter that has been discussed for this population, "
-                                                       "and whether this run applies it. Change the constants at the "
-                                                       "top of the script (EXCLUDE_PERSG, EXCLUDE_KOKRS, KNOWN_PERSG) "
-                                                       "to change them."))
-        for _c, _w in (("E", 8), ("F", 55), ("G", 60), ("H", 16), ("I", 18)):
-            _ws.column_dimensions[_c].width = _w
-            LEGEND_COLS.setdefault("Summary", {})[ord(_c) - 64] = _w
-        for _row in _ws.iter_rows(min_row=2, min_col=3, max_col=3):
-            for _c in _row:
-                _c.alignment = _Al(wrap_text=True, vertical="top")
-        write_df(xw, at_risk, "At risk")
-        PROG.note("sheet 'At risk': %s rows" % format(len(at_risk), ","))
-        nxt = add_legend(xw.sheets["At risk"], len(at_risk.columns) + 2, [
-            ("What this sheet shows", "Employees in a live ITT company code who have NO usable employee vendor in the "
-                                      "company code where ITT would post. If ITT sends an expense for them it fails "
-                                      "with 'Vendor … is not defined in company code …'. One row per employee."),
-            ("PERNR", "Personnel number (H1P)"),
-            ("Company code", "Company code the vendor is needed in: IT0017 company code if maintained and different, "
-                             "otherwise IT0001"),
-            ("CoCd source", "IT0001 or IT0017 – where 'Company code' came from"),
-            ("H1P PA0001 CoCd", "Company code in H1P PA0001 today"),
-            ("E1P PA0001 vs H1P", "Same / DIFFERENT: E1P has X / NOT in E1P – does E1P's HR copy match H1P?"),
-            ("Country", "Country of the company code (from ZHUM_LIVENESS)"),
-            ("GIN (PA0709)", "Global ID of the person"),
-            ("Other PERNRs of same GIN (CoCd)", "The person's other PERNRs and their company codes"),
-            ("Employment status (PA0000)", "Status today in H1P (Active, Leaver …)"),
-            ("Liveness rule matched", "Which ZHUM_LIVENESS rule made the employee in scope"),
-            ("Employee vendor(s) found", "Vendors with this PERNR in E1P LFB1, any company code"),
-            ("Vendor exists in company codes", "Company codes those vendors exist in"),
-            ("Permanent address (PA0006 sub 1)", "Yes / NO / Yes, but city empty – valid today; 'Future dated to "
-                                                 "dd.mm.yyyy' = a record exists but starts later"),
-            ("E1P PA0000 vs H1P", "Does E1P's employment status match H1P?"),
-            ("Bank details (PA0009 sub 2)", "Yes / NO – valid today; RPRAPA00 requires subtype 2. 'Future dated to "
-                                            "dd.mm.yyyy' = the record starts later, so the vendor job will pick the "
-                                            "employee up from that date"),
-            ("Finding", "Readable description combining all checks"),
-            ("Cause", "ONE main cause per employee – the first check (in the order below) that explains the gap"),
-        ], steps=[
-            ("ZHUM_LIVENESS", "Read the rules; 'Live ITT' ticked = in scope."),
-            ("H1P PA0001 / PA0017", "Took each employee's record valid today → company code (IT0017 overrides if "
-                                    "maintained) and org fields; applied the liveness rule. Kept only 'Yes'."),
-            ("E1P LFB1", "Looked for a vendor with LFB1-PERNR = PERNR in that company code. Kept the employee if "
-                         "there is none, or if it is blocked / marked for deletion."),
-            ("H1P PA0000, PA0709", "Added employment status, GIN and the person's other PERNRs."),
-            ("E1P PA0001, PA0000", "Compared E1P's HR copy with H1P (company code, status)."),
-            ("E1P PA0006, PA0009, T001, RPRAPA00 variants",
-             "Checked address, bank details, whether the company code exists in E1P and whether a CREATE variant "
-             "covers it."),
-            ("Cause", "Assigned the first matching cause from the list below."),
-        ])
-        add_block(xw.sheets["At risk"], len(at_risk.columns) + 2, nxt, ["Cause (checked in this order)", "Meaning"], [
-            ("0", "Leaver / not active in H1P – probably no action"),
-            ("1", "Vendor exists but is blocked or marked for deletion"),
-            ("1a", "Company code does not exist in E1P (T001)"),
-            ("1b", "Company code is in no RPRAPA00 CREATE variant – vendors are never created"),
-            ("2", "Employee not in E1P's HR copy (IDoc/ALE)"),
-            ("3a / 3b", "E1P has another company code – vendor exists there (3a) / not there either (3b). Either "
-                        "the company code is mapped to a different value on the way to E1P (e.g. placeholder NONL), "
-                        "or E1P's copy still has the old company code because the HRMD_A IDoc failed or has not "
-                        "arrived yet (check WE02/BD87)"),
-            ("4", "E1P employment status differs – usually the ALE update (HRMD_A IDoc) has not been applied yet, "
-                  "or failed (status 51/52 in WE02)"),
-            ("5", "Company code has no employee vendors at all (setup / scope)"),
-            ("6", "No permanent address IT0006 subtype 1 – RPRAPA00 skips the employee"),
-            ("6b", "No bank details IT0009 subtype 2 – RPRAPA00 skips the employee"),
-            ("6c", "Bank details and/or address exist but are future dated – no action needed, the vendor should be "
-                   "created by the first vendor run on or after that date"),
-            ("7", "City missing in the address – the XK01 (create vendor) transaction rejects it"),
-            ("7b", "The data will fail the vendor create (XK01) – see column 'Pre-create risks' and sheet "
-                   "'Pre-create risks' (postal code, region, bank key / account, payment method, template vendor, "
-                   "vendor number already taken)"),
-            ("8", "HR data looks fine – the cause isn't visible in the extracts; investigate the vendor job for "
-                  "this employee (S01 spool, S02 job log, SM35 session). Known job-side cause: S01 and S02 of a chain "
-                  "run on different servers, so S02 processes an older work file and this employee's create is "
-                  "delayed (see the US07 incident write-up)"),
-        ])
-        # v22: one row per employee + failed check
-        _pr = pre_risks.copy()
-        if len(_pr):
-            _pr.insert(1, "GIN (PA0709)", _pr["PERNR"].map(gin_of).fillna(""))
-            _pr["Team: vendor creation status"] = [team_of.get((p, c), ("", ""))[0] for p, c in zip(_pr["PERNR"], _pr["CoCd"])]
-            _pr["Team: reason for failure"] = [team_of.get((p, c), ("", ""))[1] for p, c in zip(_pr["PERNR"], _pr["CoCd"])]
-            _pr = _pr.sort_values(["Check", "CoCd", "PERNR"])
-        else:
-            _pr = pd.DataFrame(columns=["PERNR", "GIN (PA0709)", "CoCd", "Check", "Detail", "Basis"])
-        write_df(xw, _pr, "Pre-create risks")
-        PROG.note("sheet 'Pre-create risks': %s rows" % format(len(_pr), ","))
-        add_legend(xw.sheets["Pre-create risks"], len(_pr.columns) + 2, [
-            ("What this sheet shows", "Employees still WITHOUT a vendor whose HR data the vendor create (XK01) "
-                                      "would reject – found before the job tries. One row per failed check."),
-            ("Basis: E1P config (…)", "Value checked against the E1P table named (T005, T005S, BNKA, T042Z, T012, "
-                                      "template vendors in LFB1)."),
-            ("Basis: LFB1/LFA1", "Vendor number EV<PERNR> already exists but is not linked to this PERNR in this "
-                                 "company code: RPRAPA00 can't find it, so it tries to create it again and fails."),
-            ("Basis: Seen in SM35", "The same value (region, payment method, bank key, length rule) or the same "
-                                    "company code already failed in the team's findings. Fix once, fixes all."),
-            ("Basis: HR data pattern", "Placeholder or empty value (postal code 1111…, bank key empty)."),
-            ("Masking", "No account numbers, names or postal codes – only lengths and patterns."),
-            *[(k, str(v)) for k, v in pre_info],
-        ])
-        if len(active_scope):
-            write_df(xw, full_scope, "Active in scope")
-            PROG.note("sheet 'Active in scope': %s rows" % format(len(full_scope), ","))
-            add_legend(xw.sheets["Active in scope"], len(full_scope.columns) + 2, [
-                ("What this sheet shows", "Every ACTIVE employee in a live ITT company code – whether their vendor is "
-                                          "OK or not – including IS PERNRs and excluded employees (v27), each marked "
-                                          "in 'Requirement group'. Use the filters below for each question."),
-                ("HOW TO FILTER", "Filter the column headers (Data → Filter is already on):"),
-                ("  Missing vendors – the main ask", f"Requirement group = '{REQ_MAIN}' AND Vendor status ≠ 'OK'"),
-                ("  …by EE group", "then filter / sort 'EE group'"),
-                ("  …why", "then read 'Cause (if not OK)' (and 'Team: reason for failure' if the team tried)"),
-                ("  Known groups 1 / 2", f"Requirement group = '{REQ_KNOWN}'"),
-                ("  Excluded / IS", f"Requirement group = '{REQ_EXCL}' or '{REQ_IS}' – vendor status shown, "
-                                    "cause not analysed"),
-                ("  Address never reached E1P", "Address H1P vs E1P (sub 1) = 'Missing in E1P'"),
-                ("  Bank never reached E1P", f"Bank H1P vs E1P (sub {BANK_SUBTY}) = 'Missing in E1P' or 'Different…'"),
-                ("Requirement group", f"Main = all EE groups except {', '.join(sorted(KNOWN_PERSG))} (known, handled "
-                                      "separately – People Connect rule M0240) and the excluded / IS employees. EE group "
-                                      "codes are People Connect's – confirm in H1P T501T."),
+    # v28f: a FULL workbook (everything) and a LIGHT one to share (issues only; big reference sheets left out)
+    _modes = [m for m, on in (("full", "--light-only" not in sys.argv), ("light", "--full-only" not in sys.argv)) if on]
+    _orig = dict(summary=summary, at_risk=at_risk, addr_cmp=addr_cmp, bank_cmp=bank_cmp, is_sheet=is_sheet,
+                 unknown=unknown, live=live)
+    for _mode in _modes:
+        _light = _mode == "light"
+        summary, at_risk, addr_cmp, bank_cmp, is_sheet, unknown, live = (_orig[k] for k in (
+            "summary", "at_risk", "addr_cmp", "bank_cmp", "is_sheet", "unknown", "live"))
+        if _light:
+            PROG.note("LIGHT workbook: issues only")
+            _act = lambda d: d[d["Employment status (H1P)"].isin(["Active", ""])] if len(d) else d
+            at_risk = at_risk[at_risk["Cause"].astype(str).str[0] != "0"] if len(at_risk) else at_risk
+            if len(addr_cmp):
+                addr_cmp = _act(addr_cmp)
+                addr_cmp = addr_cmp[(addr_cmp["Address subtype"] == "1") & (addr_cmp["Result"] != "Different: Region")]
+            if len(bank_cmp):
+                bank_cmp = _act(bank_cmp)
+                bank_cmp = bank_cmp[bank_cmp["Subtype"] == BANK_SUBTY]
+            is_sheet = is_sheet.iloc[0:0]
+            summary = pd.concat([summary, pd.DataFrame([
+                ("LIGHT VERSION", "Issues only. Full data: the workbook without '_LIGHT' in its name."),
+                ("   left out", "leavers in 'At risk' (cause 0); 'Active in scope' (all active employees – the missing "
+                               "ones are on 'Missing Vendors Detail'); region-only address differences (counted above); "
+                               "address subtypes other than 1, bank subtypes other than " + BANK_SUBTY + ", non-active "
+                               "employees in the H1P vs E1P sheets; IS PERNRs, 'Not live or not in table', "
+                               "'Liveness (as read)'"),
+            ], columns=["Item", "Value"])], ignore_index=True)
+        out = folder / f"Vendor_Liveness_Check_{TODAY:%Y%m%d}_v28{'_LIGHT' if _light else ''}.xlsx"
+        with pd.ExcelWriter(out, engine="openpyxl") as xw:
+            write_df(xw, summary, "Summary")
+            PROG.note("sheet 'Summary': %s rows" % format(len(summary), ","))
+            from openpyxl.styles import Alignment as _Al
+            _ws = xw.sheets["Summary"]
+            _ws.column_dimensions["A"].width, _ws.column_dimensions["B"].width = 60, 25
+            _ws.column_dimensions["C"].width = 100
+            # v28: population used for the numbers, and the filters that could be used
+            _r = add_block(_ws, 5, 1, ["Step", "Population used for these numbers", "Rule (extract / field)",
+                                       "Employees left", "Removed at this step"],
+                           [(a, b, c, d, e) for a, b, c, d, e in POP_STEPS])
+            add_block(_ws, 5, _r, ["Possible population filter", "In this run", "Note"],
+                      [(a, b, c) for a, b, c in POP_OPTIONS],
+                      intro=("Which filters are applied?", "Every filter that has been discussed for this population, "
+                                                           "and whether this run applies it. Change the constants at the "
+                                                           "top of the script (EXCLUDE_PERSG, EXCLUDE_KOKRS, KNOWN_PERSG) "
+                                                           "to change them."))
+            for _c, _w in (("E", 8), ("F", 55), ("G", 60), ("H", 16), ("I", 18)):
+                _ws.column_dimensions[_c].width = _w
+                LEGEND_COLS.setdefault("Summary", {})[ord(_c) - 64] = _w
+            for _row in _ws.iter_rows(min_row=2, min_col=3, max_col=3):
+                for _c in _row:
+                    _c.alignment = _Al(wrap_text=True, vertical="top")
+            write_df(xw, at_risk, "At risk")
+            PROG.note("sheet 'At risk': %s rows" % format(len(at_risk), ","))
+            nxt = add_legend(xw.sheets["At risk"], len(at_risk.columns) + 2, [
+                ("What this sheet shows", "Employees in a live ITT company code who have NO usable employee vendor in the "
+                                          "company code where ITT would post. If ITT sends an expense for them it fails "
+                                          "with 'Vendor … is not defined in company code …'. One row per employee."),
                 ("PERNR", "Personnel number (H1P)"),
+                ("Company code", "Company code the vendor is needed in: IT0017 company code if maintained and different, "
+                                 "otherwise IT0001"),
+                ("CoCd source", "IT0001 or IT0017 – where 'Company code' came from"),
+                ("H1P PA0001 CoCd", "Company code in H1P PA0001 today"),
+                ("E1P PA0001 vs H1P", "Same / DIFFERENT: E1P has X / NOT in E1P – does E1P's HR copy match H1P?"),
+                ("Country", "Country of the company code (from ZHUM_LIVENESS)"),
                 ("GIN (PA0709)", "Global ID of the person"),
-                ("Company code", "Company code the vendor is needed in (IT0017 if maintained and different, else IT0001)"),
-                ("Country", "Country of the company code (ZHUM_LIVENESS)"),
-                ("Vendor(s) in company code", "Vendors in E1P LFB1 with this PERNR in this company code"),
-                ("Vendor status", "OK / Missing – no employee vendor at all / Vendor only in other company code(s) / "
-                                  "Multiple vendors in company code / Vendor exists but blocked or flagged for deletion"),
-                ("All employee vendors", "All vendors with this PERNR in E1P LFB1, any company code"),
-                ("Vendor exists in company codes", "Company codes of those vendors"),
-                ("E1P PA0001 vs H1P", "Same / DIFFERENT: E1P has X / NOT in E1P"),
-                ("Cause (if not OK)", "Main cause from the 'At risk' sheet"),
-                ("EE group / EE subgroup", "PERSG / PERSK from H1P PA0001 (v24)"),
-                ("Permanent address (PA0006 sub 1)", "Yes / NO / Future dated to … / Yes, but city empty (v24)"),
-                (f"Bank H1P vs E1P (sub {BANK_SUBTY})", "Same / Different: fields / Missing in E1P – see sheet 'Bank H1P vs E1P' (v24)"),
+                ("Other PERNRs of same GIN (CoCd)", "The person's other PERNRs and their company codes"),
+                ("Employment status (PA0000)", "Status today in H1P (Active, Leaver …)"),
+                ("Liveness rule matched", "Which ZHUM_LIVENESS rule made the employee in scope"),
+                ("Employee vendor(s) found", "Vendors with this PERNR in E1P LFB1, any company code"),
+                ("Vendor exists in company codes", "Company codes those vendors exist in"),
+                ("Permanent address (PA0006 sub 1)", "Yes / NO / Yes, but city empty – valid today; 'Future dated to "
+                                                     "dd.mm.yyyy' = a record exists but starts later"),
+                ("E1P PA0000 vs H1P", "Does E1P's employment status match H1P?"),
+                ("Bank details (PA0009 sub 2)", "Yes / NO – valid today; RPRAPA00 requires subtype 2. 'Future dated to "
+                                                "dd.mm.yyyy' = the record starts later, so the vendor job will pick the "
+                                                "employee up from that date"),
+                ("Finding", "Readable description combining all checks"),
+                ("Cause", "ONE main cause per employee – the first check (in the order below) that explains the gap"),
             ], steps=[
-                ("ZHUM_LIVENESS", "Company codes / rules with 'Live ITT' ticked."),
-                ("H1P PA0001 / PA0000", "Employees with a record valid today in those company codes and employment "
-                                        "status 3 (active). BMHR/BM51 removed."),
-                ("H1P PA0709", "GIN of each employee."),
-                ("E1P LFB1", "Vendors per PERNR + company code; vendor status assigned as above."),
-                ("At risk", "Cause added for employees without a usable vendor."),
+                ("ZHUM_LIVENESS", "Read the rules; 'Live ITT' ticked = in scope."),
+                ("H1P PA0001 / PA0017", "Took each employee's record valid today → company code (IT0017 overrides if "
+                                        "maintained) and org fields; applied the liveness rule. Kept only 'Yes'."),
+                ("E1P LFB1", "Looked for a vendor with LFB1-PERNR = PERNR in that company code. Kept the employee if "
+                             "there is none, or if it is blocked / marked for deletion."),
+                ("H1P PA0000, PA0709", "Added employment status, GIN and the person's other PERNRs."),
+                ("E1P PA0001, PA0000", "Compared E1P's HR copy with H1P (company code, status)."),
+                ("E1P PA0006, PA0009, T001, RPRAPA00 variants",
+                 "Checked address, bank details, whether the company code exists in E1P and whether a CREATE variant "
+                 "covers it."),
+                ("Cause", "Assigned the first matching cause from the list below."),
             ])
-        if len(addr_grp):                                                                     # v24
-            write_df(xw, addr_grp, "Missing address by EE group")
-            xw.sheets["Missing address by EE group"].column_dimensions["G"].number_format = "0.0%"
-            for _c in xw.sheets["Missing address by EE group"]["G"][1:]:
-                _c.number_format = "0.0%"
-            add_legend(xw.sheets["Missing address by EE group"], len(addr_grp.columns) + 2, [
-                ("What this sheet shows", "Active employees in scope (same population as 'Active in scope') grouped by "
-                                          "employee group and subgroup, with how many have no usable permanent / "
-                                          "mailing address (IT0006 subtype 1, the address RPRAPA00 uses for the vendor)."),
-                ("EE group / EE subgroup", "PERSG / PERSK from the H1P PA0001 record valid today. Meaning: SE16 T501T / T503T"),
-                ("No address", "No IT0006 subtype 1 record valid today"),
-                ("Future-dated only", "A record exists but starts after today"),
-                ("City empty", "Record valid today but the city is blank"),
-                ("Missing (any)", "Sum of the three"),
-                ("% missing", "Missing (any) / active employees in scope in that group"),
-                ("Company codes with most missing", "Where the missing ones sit (company code (count))"),
-            ], steps=[
-                ("Active in scope", "Took every active, live, non-IS, non-excluded employee."),
-                ("PA0006", "Checked the address valid today (E1P copy preferred, as RPRAPA00 reads E1P)."),
-                ("PA0001", "Grouped by employee group and subgroup."),
+            add_block(xw.sheets["At risk"], len(at_risk.columns) + 2, nxt, ["Cause (checked in this order)", "Meaning"], [
+                ("0", "Leaver / not active in H1P – probably no action"),
+                ("1", "Vendor exists but is blocked or marked for deletion"),
+                ("1a", "Company code does not exist in E1P (T001)"),
+                ("1b", "Company code is in no RPRAPA00 CREATE variant – vendors are never created"),
+                ("2", "Employee not in E1P's HR copy (IDoc/ALE)"),
+                ("3a / 3b", "E1P has another company code – vendor exists there (3a) / not there either (3b). Either "
+                            "the company code is mapped to a different value on the way to E1P (e.g. placeholder NONL), "
+                            "or E1P's copy still has the old company code because the HRMD_A IDoc failed or has not "
+                            "arrived yet (check WE02/BD87)"),
+                ("4", "E1P employment status differs – usually the ALE update (HRMD_A IDoc) has not been applied yet, "
+                      "or failed (status 51/52 in WE02)"),
+                ("5", "Company code has no employee vendors at all (setup / scope)"),
+                ("6", "No permanent address IT0006 subtype 1 – RPRAPA00 skips the employee"),
+                ("6b", "No bank details IT0009 subtype 2 – RPRAPA00 skips the employee"),
+                ("6c", "Bank details and/or address exist but are future dated – no action needed, the vendor should be "
+                       "created by the first vendor run on or after that date"),
+                ("7", "City missing in the address – the XK01 (create vendor) transaction rejects it"),
+                ("7b", "The data will fail the vendor create (XK01) – see column 'Pre-create risks' and sheet "
+                       "'Pre-create risks' (postal code, region, bank key / account, payment method, template vendor, "
+                       "vendor number already taken)"),
+                ("8", "HR data looks fine – the cause isn't visible in the extracts; investigate the vendor job for "
+                      "this employee (S01 spool, S02 job log, SM35 session). Known job-side cause: S01 and S02 of a chain "
+                      "run on different servers, so S02 processes an older work file and this employee's create is "
+                      "delayed (see the US07 incident write-up)"),
             ])
-        if len(addr_cmp):                                                                     # v26
-            write_df(xw, addr_cmp, "Address H1P vs E1P")
-            PROG.note("sheet 'Address H1P vs E1P': %s rows" % format(len(addr_cmp), ","))
-            add_legend(xw.sheets["Address H1P vs E1P"], len(addr_cmp.columns) + 2, [
-                ("What this sheet shows", "Employees whose IT0006 address valid today differs between H1P and E1P, or "
-                                          "exists in only one system, per address subtype. Only differences are listed. "
-                                          "Vendor creation (RPRAPA00) uses subtype 1 from E1P."),
-                ("Result", "Missing in E1P (in H1P, not in E1P: replication) / Different: <fields> / Only in E1P"),
-                ("Address subtype", "IT0006 subtype. Only subtypes that exist in the E1P file are compared; the "
-                                    "others are listed on the Summary."),
-                ("EE group", "PERSG from H1P PA0001. People Connect lets groups 1, 2 and 9 save without a "
-                             "Current Mailing / Business address (rule M0240) – check codes in T501T."),
-                ("Country / Region", "Shown in full (not personal)"),
-                ("City / postal code / street differ", "Which of these differ – values not shown"),
-                ("Next step", "Missing / different in E1P: check SM58 in H1P (destination E1PCLNT110) and WE02 in E1P "
-                              "for the PERNR, then resend after checking with the team."),
-            ], steps=[
-                ("H1P PA0006 / E1P PA0006", "Record valid today per PERNR + subtype in each system."),
-                ("Exclusions", "Controlling area SLB8 / employee group 9 removed (as everywhere)."),
-                ("Compare", "Country, region, postal code, city, street – whichever columns are in both files."),
+            # v22: one row per employee + failed check
+            _pr = pre_risks.copy()
+            if len(_pr):
+                _pr.insert(1, "GIN (PA0709)", _pr["PERNR"].map(gin_of).fillna(""))
+                _pr["Team: vendor creation status"] = [team_of.get((p, c), ("", ""))[0] for p, c in zip(_pr["PERNR"], _pr["CoCd"])]
+                _pr["Team: reason for failure"] = [team_of.get((p, c), ("", ""))[1] for p, c in zip(_pr["PERNR"], _pr["CoCd"])]
+                _pr = _pr.sort_values(["Check", "CoCd", "PERNR"])
+            else:
+                _pr = pd.DataFrame(columns=["PERNR", "GIN (PA0709)", "CoCd", "Check", "Detail", "Basis"])
+            write_df(xw, _pr, "Pre-create risks")
+            PROG.note("sheet 'Pre-create risks': %s rows" % format(len(_pr), ","))
+            add_legend(xw.sheets["Pre-create risks"], len(_pr.columns) + 2, [
+                ("What this sheet shows", "Employees still WITHOUT a vendor whose HR data the vendor create (XK01) "
+                                          "would reject – found before the job tries. One row per failed check."),
+                ("Basis: E1P config (…)", "Value checked against the E1P table named (T005, T005S, BNKA, T042Z, T012, "
+                                          "template vendors in LFB1)."),
+                ("Basis: LFB1/LFA1", "Vendor number EV<PERNR> already exists but is not linked to this PERNR in this "
+                                     "company code: RPRAPA00 can't find it, so it tries to create it again and fails."),
+                ("Basis: Seen in SM35", "The same value (region, payment method, bank key, length rule) or the same "
+                                        "company code already failed in the team's findings. Fix once, fixes all."),
+                ("Basis: HR data pattern", "Placeholder or empty value (postal code 1111…, bank key empty)."),
+                ("Masking", "No account numbers, names or postal codes – only lengths and patterns."),
+                *[(k, str(v)) for k, v in pre_info],
             ])
-        if len(bank_cmp):                                                                     # v24
-            write_df(xw, bank_cmp, "Bank H1P vs E1P")
-            PROG.note("sheet 'Bank H1P vs E1P': %s rows" % format(len(bank_cmp), ","))
-            add_legend(xw.sheets["Bank H1P vs E1P"], len(bank_cmp.columns) + 2, [
-                ("What this sheet shows", "Employees whose IT0009 bank details valid today differ between H1P and E1P, "
-                                          "or exist in only one system – e.g. a change that never reached E1P because the "
-                                          "ALE transfer got stuck (GIN 02199594). Only differences are listed."),
-                ("Result", "Missing in E1P / Different: <fields> / Only in E1P"),
-                ("Subtype", "IT0009 subtype. Only subtypes that exist in the E1P file are compared; subtypes E1P never "
-                            "receives are listed on the Summary instead."),
-                ("Start dates differ", "Yes = the records valid today start on different dates (newer record in one system)"),
-                ("Account (last 4)", "Masked – last 4 characters only. Leading zeros ignored in the comparison"),
-                ("Payee differs", "Payee name (EMFTX) differs – value not shown"),
-                ("Next step", "Missing / different in E1P: check SM58 in H1P and WE02 in E1P, then resend (PFAL) after "
-                              "checking with the team. Different vendor bank data follows after the next RPRAPA00 run."),
-            ], steps=[
-                ("H1P PA0009 / E1P PA0009", "Record valid today per PERNR + subtype in each system."),
-                ("Exclusions", "Controlling area SLB8 / employee group 9 removed (as everywhere)."),
-                ("Compare", "Bank country, bank key, account number, payment method, payee and reference – whichever "
-                            "columns are in both files."),
-            ])
-        if len(old_cocd):
-            write_df(xw, old_cocd, "Vendor in other CoCd")
-            PROG.note("sheet 'Vendor in other CoCd': %s rows" % format(len(old_cocd), ","))
-            add_legend(xw.sheets["Vendor in other CoCd"], len(old_cocd.columns) + 2, [
-                ("What this sheet shows", "Active employees with NO vendor in their current company code, but a vendor "
-                                          "with their PERNR in another company code – typically an old company code "
-                                          "after a transfer. ITT posts to the current company code, and an FI posting needs the vendor in that company "
-                                          "code (LFB1), so the expense fails with 'Vendor EV… is not defined in company "
-                                          "code …' (F5 104) until the vendor is extended to it."),
-                ("Company code", "Current company code (where the vendor is needed)"),
-                ("All employee vendors / Vendor exists in company codes", "Where the existing vendor(s) are"),
-                ("Other PERNRs of same GIN (CoCd)", "The person's other PERNRs – shows earlier assignments"),
-                ("E1P PA0001 vs H1P", "Whether E1P already knows the new company code"),
-                ("CREA_CC would extend it?", "Whether an RPRAPA00 CREATE variant covers the current company code – if "
-                                             "yes, the job should extend the existing vendor to it"),
-                ("Cause (if not OK)", "Main cause from the 'At risk' sheet"),
-            ], steps=[
-                ("Active in scope", "Took the rows with vendor status 'Vendor only in other company code(s)'."),
-                ("H1P PA0709", "Added the person's other PERNRs and their company codes."),
-                ("RPRAPA00 variants", "Checked whether the current company code is in a CREATE variant."),
-            ])
-        if len(disc):
-            write_df(xw, disc, "H1P vs E1P discrepancies")
-            PROG.note("sheet 'H1P vs E1P discrepancies': %s rows" % format(len(disc), ","))
-            add_legend(xw.sheets["H1P vs E1P discrepancies"], len(disc.columns) + 2, [
-                ("What this sheet shows", "Active employees whose E1P company code differs from H1P, or who are missing "
-                                          "from E1P: likely replication problems (e.g. the cross-country transfers "
-                                          "Punmesh described). Expected differences are excluded: placeholder company "
-                                          "code NONL in E1P, and H1P company codes that don't exist in E1P (T001). "
-                                          "IS PERNRs skipped."),
-                ("H1P CoCd / E1P CoCd", "Company code valid today in H1P PA0001 / in E1P's copy of PA0001"),
-                ("Type", "Different company code / Not in E1P at all"),
-                ("Cross-country?", "Yes = the two company codes are in different countries"),
-                ("Live ITT (H1P CoCd)", "Liveness result for the H1P company code"),
-                ("E1P PA0000 vs H1P", "Whether E1P's employment status matches"),
-                ("Vendor in H1P CoCd / E1P CoCd", "Vendor in E1P LFB1 for PERNR + that company code"),
-                ("Other PERNRs of same GIN (CoCd)", "The person's other PERNRs"),
-            ], steps=[
-                ("H1P PA0001 / PA0000", "Active employees with a record valid today (BMHR/BM51 removed)."),
-                ("E1P PA0001", "Same PERNR in E1P: kept if missing or different company code."),
-                ("E1P T001", "Removed H1P company codes that do not exist in E1P and E1P company code NONL."),
-                ("E1P PA0000, LFB1", "Added E1P status and vendor checks for both company codes."),
-                ("Next step", "Check these PERNRs in WE02/BD87 (HRMD_A) and SM37 (RBDMIDOC / PFAL) in H1P."),
-            ])
-        if len(is_sheet):
-            write_df(xw, is_sheet, "IS PERNRs (skipped)")
-            PROG.note("sheet 'IS PERNRs (skipped)': %s rows" % format(len(is_sheet), ","))
-            add_legend(xw.sheets["IS PERNRs (skipped)"], len(is_sheet.columns) + 2, [
-                ("What this sheet shows", "International-assignment PERNRs (company codes BMHR / BM51) in a live rule. "
-                                          "They are skipped in all checks as agreed with the team – the person's local "
-                                          "PERNR carries the vendor. Listed only for reference."),
-                ("Other PERNRs of same GIN (CoCd)", "The person's local PERNR(s) – those are checked instead"),
-                ("Employee vendor(s) found", "Vendors with the IS PERNR in E1P LFB1 (normally none)"),
-            ], steps=[
-                ("H1P PA0001", "Employees whose company code valid today is BMHR or BM51 and whose liveness is Yes."),
-                ("H1P PA0000, PA0709, E1P LFB1", "Added status, GIN, other PERNRs and vendors."),
-            ])
-        if have_ven:
-            write_df(xw, cov, "Coverage by CoCd")
-            PROG.note("sheet 'Coverage by CoCd': %s rows" % format(len(cov), ","))
-        if len(pairs):
-            write_df(xw, pairs, "CoCd H1P vs E1P")
-            PROG.note("sheet 'CoCd H1P vs E1P': %s rows" % format(len(pairs), ","))
-            add_legend(xw.sheets["CoCd H1P vs E1P"], len(pairs.columns) + 2, [
-                ("What this sheet shows", "Only employees whose company code in E1P's copy of PA0001 differs from H1P, "
-                                          "grouped by company-code pair. Employees with the same company code in both "
-                                          "systems are not listed."),
-                ("H1P CoCd", "Company code in H1P (PA0001, current record)"),
-                ("E1P CoCd", "Company code the same PERNR has in E1P's copy of PA0001"),
-                ("Type", "Placeholder NONL (expected) / H1P company code not in E1P (T001) / Real "
-                         "discrepancy – check IDoc/ALE. Only the last type is a transfer problem."),
-                ("Employees", "Number of employees with this pair, any employment status"),
-                ("Active", "Of those, how many are active (employment status 3)"),
-                ("Vendor in E1P CoCd", "A count, not true/false: how many of these employees have an employee "
-                                       "vendor (E1P LFB1-PERNR) in the E1P company code"),
-                ("Vendor in H1P CoCd", "A count: how many have an employee vendor in E1P LFB1 for the H1P company code"),
-                ("How to read it", "Many employees in one pair = systematic mapping (e.g. company codes not set up in "
-                                   "E1P parked under a placeholder such as NONL). A few employees spread over many "
-                                   "pairs = stale or failed IDoc updates."),
-            ], steps=[
-                ("H1P PA0001", "Took each employee's record valid today and read the company code (BUKRS) → 'H1P CoCd'. "
-                               "PERNRs are compared without leading zeros."),
-                ("H1P PA0000", "Read the employment status valid today; status 3 = active → 'Active'."),
-                ("E1P PA0001", "Looked up the same PERNR in E1P's copy of PA0001 (record valid today) → 'E1P CoCd'. "
-                               "Kept only employees where the E1P company code differs from H1P."),
-                ("E1P LFB1", "Read all employee vendors (vendor, company code, LFB1-PERNR). For each employee checked "
-                             "whether a vendor exists for PERNR + E1P CoCd and for PERNR + H1P CoCd, then counted them."),
-                ("Result", "Grouped the employees by the pair H1P CoCd → E1P CoCd and counted employees, active "
-                           "employees and vendors per pair; sorted by number of employees."),
-            ])
-        if have_ven and (dup > 1).any():
-            dd = link[link.set_index(["PERNR", "CoCd"]).index.isin(dup[dup > 1].index)]
-            (dd.groupby(["PERNR", "CoCd"])
-               .agg(Vendors=("Vendor", lambda x: ", ".join(sorted(set(x)))),
-                    Blocked=("Blocked", "sum"), Deleted=("Deleted", "sum"))
-               .reset_index().assign(**{"H1P status": lambda t: t["PERNR"].map(status_flag)})
-               .to_excel(xw, sheet_name="Duplicate vendors", index=False))
-            nxt = add_legend(xw.sheets["Duplicate vendors"], 8, [
-                ("What this sheet shows", "Every PERNR + company code combination where E1P LFB1 has more than one "
-                                          "employee vendor. There should be exactly one: RPRAPA00 looks up the vendor "
-                                          "by LFB1-PERNR + company code and fails with 'Multiple vendor IDs exist' "
-                                          "when it finds more than one."),
-                ("PERNR", "Personnel number, taken from LFB1-PERNR on the vendors"),
-                ("CoCd", "Company code of the vendor (LFB1-BUKRS)"),
-                ("Vendors", "All vendor numbers carrying this PERNR in this company code"),
-                ("Blocked", "How many of them have a posting block (LFB1-SPERR)"),
-                ("Deleted", "How many are marked for deletion (LFB1-LOEVM)"),
-                ("H1P status", "The employee's current status in H1P (active, leaver…)"),
-                ("How to read it", "2–3 vendors = real duplicate (e.g. old E + GIN vendor + new EV+PERNR vendor, "
-                                   "or an EV vendor of an earlier PERNR): keep one, block / mark the others for "
-                                   "deletion. Dozens of vendors on one PERNR (e.g. 18234) = PERNR field filled "
-                                   "wrongly on unrelated vendors, not one person."),
-            ], steps=[
-                ("E1P LFB1", "Read all employee vendors: vendor (LIFNR), company code (BUKRS), PERNR, posting block "
-                             "(SPERR) and deletion flag (LOEVM). PERNRs are compared without leading zeros. If LFB1-PERNR "
-                             "is empty, the PERNR is taken from an EV + PERNR vendor number instead (not from old E vendors: their digits are the GIN, not a PERNR)."),
-                ("Count", "Counted the distinct vendors per PERNR + company code and kept only combinations with "
-                          "more than one vendor."),
-                ("Flags", "Counted how many of those vendors are blocked or marked for deletion."),
-                ("H1P PA0000", "Added the employee's employment status valid today in H1P → 'H1P status'."),
-            ])
-            add_block(xw.sheets["Duplicate vendors"], 8, nxt,
-                      ["Vendors found", "Create run (XK01)", "Change run (XK02)"], [
-                ("0", "Write a create record. In this setup the new vendor number is EV + PERNR (e.g. EV80202040). "
-                      "If 'extend company codes' (CREA_CC) is on and the PERNR has a vendor in another company code, "
-                      "it writes an extend record for that existing vendor instead.", "Nothing to change"),
-                ("1", "Skip: the vendor already exists", "Write a change record for that vendor"),
-                ("2+", "Error 'Multiple vendor IDs exist'", "Same error"),
-                ("Then", "RFBIKR00 reads the file and checks each record against the database before building the "
-                         "batch input session. A create record for a vendor number that already exists (FB104/FB125) "
-                         "cancels the whole job, e.g. US07 on 25 Nov 2026 (EV80202040 in US01).", ""),
-            ], intro=("How RPRAPA00 finds the vendor",
-                      "The lookup is on the PERNR, not the vendor number: for each selected employee RPRAPA00 searches "
-                      "E1P LFB1 for PERNR = <employee> AND company code = <company code>. What it does next depends "
-                      "on how many vendors that search returns (table below). This is why this sheet matters: two or "
-                      "more vendors with the same PERNR in one company code block the employee's vendor updates, and "
-                      "a vendor without the right PERNR is not found, so RPRAPA00 tries to create it again."))
-        if len(var):
-            var[["Variant", "Mode", "Company codes", "CREA_CC", "Bank subtype", "Address subtype", "NO_9_OK",
-                 "Test run", "Session", "File name", "Create work file only", "Used by a job (TBTCP)",
-                 "Variants with the same file name (as printed)",
-                 "Company codes also in another CREATE variant"]].to_excel(xw, sheet_name="RPRAPA00 variants", index=False)
-            add_legend(xw.sheets["RPRAPA00 variants"], 16, [
-                ("What this sheet shows", "Every RPRAPA00 variant from the SE38 variant print: what it does and which "
-                                          "company codes, work file and batch input session it uses."),
-                ("Mode", "CREATE (Initial setup) / CHANGE / REFRESH / DAILY / LOCK"),
-                ("File name", "Work file RPRAPA00 writes and RFBIKR00 reads. The variant PRINT cuts long names at about "
-                              "45 characters (e.g. 'InitialLoad_US…'): check the full name in SE38 before concluding "
-                              "that two variants share a file."),
-                ("Create work file only", "X = RPRAPA00 only writes the file; a separate job (Redwood S02) must start "
-                                          "RFBIKR00. Without X, RPRAPA00 starts RFBIKR00 itself on the same server."),
-                ("Variants with the same file name (as printed)", "Other variants that write a file with the same "
-                                                                  "(printed) name – a later run overwrites the earlier one."),
-                ("Used by a job (TBTCP)", "Yes = a scheduled job step runs RPRAPA00 with this variant (from the TBTCP "
-                                          "extract in the folder). Unused variants are ignored in the duplicate check."),
-                ("Company codes also in another CREATE variant", "Company codes that two create variants cover – two "
-                                                                 "chains can create a vendor for the same employee "
-                                                                 "(duplicate vendors / FB104 aborts)."),
-            ])
-        if len(err_sum):
-            write_df(xw, err_sum, "Error summary")
-            PROG.note("sheet 'Error summary': %s rows" % format(len(err_sum), ","))
-        (err_out if len(err_out) else pd.DataFrame({"Info": ["No errors file found (name must contain 'error')"]})
-         ).to_excel(xw, sheet_name="Error check", index=False)
-        if len(extracts):
-            write_df(xw, extracts, "Extracts used")
-            PROG.note("sheet 'Extracts used': %s rows" % format(len(extracts), ","))
-            add_legend(xw.sheets["Extracts used"], len(extracts.columns) + 2, [
-                ("What this sheet shows", "Every extract the script read, and when it was pulled. All results are "
-                                          "only as current as the oldest extract they use."),
-                ("Pulled", "Date in the file name if it has one (e.g. _20261126), otherwise the file's last-modified "
-                           "date on this computer – usually the day it was exported. Name new extracts with the date "
-                           "to make this exact."),
-                ("Age (days)", "Days between the extract date and the run date. 'Valid today' checks use the run date, "
-                               "so an old extract can miss hires, transfers or vendors created since."),
-                ("How to read it", "Extracts pulled on different days can disagree, e.g. a vendor created after the "
-                                   "LFB1 extract shows as missing. Re-pull the oldest ones before sending results."),
-            ])
-        write_df(xw, unknown, "Not live or not in table")
-        PROG.note("sheet 'Not live or not in table': %s rows" % format(len(unknown), ","))
-        add_legend(xw.sheets["Not live or not in table"], 6, [
-            ("What this sheet shows", "Employees whose company code is NOT in scope for ITT, grouped by company code. "
-                                      "In-scope employees (liveness result Yes) are deliberately left out – they are "
-                                      "analysed on 'Coverage by CoCd' and 'At risk'. This sheet shows what was excluded "
-                                      "and how many active people that affects."),
-            ("Company code", "Employee's company code in H1P (PA0001 record valid today)"),
-            ("Liveness result", "NO = the company code is in ZHUM_LIVENESS but 'Live ITT' is not ticked. "
-                                "Not in table = the company code does not appear in ZHUM_LIVENESS at all. "
-                                "No matching rule = the company code is in the table, but only with rules for other "
-                                "org values (personnel area / subarea …) than the employee's."),
-            ("Employees (all statuses)", "Number of employees in this company code, including leavers"),
-            ("of which active", "Of those, how many have employment status 3 (active) today in H1P PA0000"),
-            ("How to read it", "Active employees in a NO / Not in table company code get no ITT vendor by design. "
-                               "Check the top rows with the business: if they should be live, ZHUM_LIVENESS needs "
-                               "updating."),
-        ], steps=[
-            ("ZHUM_LIVENESS", "Read the liveness rules per company code (with optional personnel area / subarea "
-                              "etc.); 'Live ITT' ticked = in scope."),
-            ("H1P PA0001", "Took each employee's record valid today: company code and org fields."),
-            ("Match", "Applied the most specific matching liveness rule to each employee → Yes / NO / No matching "
-                      "rule; company code not in the table → Not in table."),
-            ("H1P PA0000", "Read the employment status valid today; status 3 = active."),
-            ("Result", "Kept only employees whose result is not Yes, then counted employees and active employees "
-                       "per company code and result; sorted by active employees."),
-        ])
-        lv = live.copy()
-        for dc in ("Start", "End"):
-            if dc in lv.columns:   # show SAP's open end date as 9999-12-31 instead of the technical 2262-04-11
-                lv[dc] = lv[dc].map(lambda d: "" if pd.isna(d) else
-                                    ("9999-12-31" if d >= pd.Timestamp("2262-01-01") else d.strftime("%Y-%m-%d")))
-        write_df(xw, lv, "Liveness (as read)")
-        PROG.note("sheet 'Liveness (as read)': %s rows" % format(len(lv), ","))
-        add_legend(xw.sheets["Liveness (as read)"], len(lv.columns) + 2, [
-            ("What this sheet shows", "The ZHUM_LIVENESS table exactly as the script understood it – one row per "
-                                      "liveness rule. Use it to check that the extract was read correctly."),
-            ("CoCd / Country", "Company code and country of the rule"),
-            ("WERKS … GSBER", "Optional org fields (personnel area, subarea, employee group / subgroup, payroll "
-                              "area, business area). Blank = the rule applies to every value."),
-            ("Start / End", "Validity of the rule; 9999-12-31 = open-ended"),
-            ("Live ITT / Live on EC / Live on PY", "The liveness flags. The script uses 'Live ITT' to decide whether "
-                                                   "an employee is in scope."),
-            ("Specificity", "How many org fields the rule fills in (0 = whole company code). When several rules fit an "
-                            "employee, the one with the highest specificity wins – e.g. a rule for one personnel area "
-                            "overrides the company-code-level rule."),
-        ], steps=[
-            ("ZHUM_LIVENESS", "Read the extract; kept only rules valid today."),
-            ("Specificity", "Counted the filled org fields per rule and sorted each company code's rules from most to "
-                            "least specific."),
-            ("Used by", "Every employee is matched against these rules (see 'Not live or not in table' for the "
-                        "employees whose result is not Yes)."),
-        ])
-        if len(active_scope):                                     # v24
-            write_dashboard(xw, full_scope)
-        write_categories(xw)                                      # v28
-        _wb = xw.book                                             # v28: right after the Dashboard / detail
-        _wb.move_sheet("Categories explained",
-                       offset=min(2, len(_wb.sheetnames) - 1) - _wb.sheetnames.index("Categories explained"))
-        PROG.note("formatting sheets (freeze header, filters, column widths)")
-        from openpyxl.styles import Alignment as _A, Font as _F
-        for ws in xw.book.worksheets:
-            if ws.title in DASH_SHEETS:                               # v24: Dashboard keeps its own layout
-                continue
-            ws.freeze_panes = "A2"
-            keep = LEGEND_COLS.get(ws.title, {})
-            # v21 layout: bold, wrapped header row; data columns sized to their values (header wraps instead of
-            # making the column wide); explanation tables keep their fixed widths and wrapped text
-            for col in ws.iter_cols(min_row=1, max_row=min(ws.max_row, 200)):
-                idx = col[0].column
-                letter = col[0].column_letter
-                hdr = col[0]
-                if hdr.value is not None:
-                    hdr.font = _F(name="Calibri", size=11, bold=True)
-                    hdr.alignment = _A(wrap_text=True, vertical="center",
-                                       horizontal="left" if idx in keep else "center")
-                if idx in keep:
-                    ws.column_dimensions[letter].width = keep[idx]
+            if len(active_scope) and not _light:
+                write_df(xw, full_scope, "Active in scope")
+                PROG.note("sheet 'Active in scope': %s rows" % format(len(full_scope), ","))
+                add_legend(xw.sheets["Active in scope"], len(full_scope.columns) + 2, [
+                    ("What this sheet shows", "Every ACTIVE employee in a live ITT company code – whether their vendor is "
+                                              "OK or not – including IS PERNRs and excluded employees (v27), each marked "
+                                              "in 'Requirement group'. Use the filters below for each question."),
+                    ("HOW TO FILTER", "Filter the column headers (Data → Filter is already on):"),
+                    ("  Missing vendors – the main ask", f"Requirement group = '{REQ_MAIN}' AND Vendor status ≠ 'OK'"),
+                    ("  …by EE group", "then filter / sort 'EE group'"),
+                    ("  …why", "then read 'Cause (if not OK)' (and 'Team: reason for failure' if the team tried)"),
+                    ("  Known groups 1 / 2", f"Requirement group = '{REQ_KNOWN}'"),
+                    ("  Excluded / IS", f"Requirement group = '{REQ_EXCL}' or '{REQ_IS}' – vendor status shown, "
+                                        "cause not analysed"),
+                    ("  Address never reached E1P", "Address H1P vs E1P (sub 1) = 'Missing in E1P'"),
+                    ("  Bank never reached E1P", f"Bank H1P vs E1P (sub {BANK_SUBTY}) = 'Missing in E1P' or 'Different…'"),
+                    ("Requirement group", f"Main = all EE groups except {', '.join(sorted(KNOWN_PERSG))} (known, handled "
+                                          "separately – People Connect rule M0240) and the excluded / IS employees. EE group "
+                                          "codes are People Connect's – confirm in H1P T501T."),
+                    ("PERNR", "Personnel number (H1P)"),
+                    ("GIN (PA0709)", "Global ID of the person"),
+                    ("Company code", "Company code the vendor is needed in (IT0017 if maintained and different, else IT0001)"),
+                    ("Country", "Country of the company code (ZHUM_LIVENESS)"),
+                    ("Vendor(s) in company code", "Vendors in E1P LFB1 with this PERNR in this company code"),
+                    ("Vendor status", "OK / Missing – no employee vendor at all / Vendor only in other company code(s) / "
+                                      "Multiple vendors in company code / Vendor exists but blocked or flagged for deletion"),
+                    ("All employee vendors", "All vendors with this PERNR in E1P LFB1, any company code"),
+                    ("Vendor exists in company codes", "Company codes of those vendors"),
+                    ("E1P PA0001 vs H1P", "Same / DIFFERENT: E1P has X / NOT in E1P"),
+                    ("Cause (if not OK)", "Main cause from the 'At risk' sheet"),
+                    ("EE group / EE subgroup", "PERSG / PERSK from H1P PA0001 (v24)"),
+                    ("Permanent address (PA0006 sub 1)", "Yes / NO / Future dated to … / Yes, but city empty (v24)"),
+                    (f"Bank H1P vs E1P (sub {BANK_SUBTY})", "Same / Different: fields / Missing in E1P – see sheet 'Bank H1P vs E1P' (v24)"),
+                ], steps=[
+                    ("ZHUM_LIVENESS", "Company codes / rules with 'Live ITT' ticked."),
+                    ("H1P PA0001 / PA0000", "Employees with a record valid today in those company codes and employment "
+                                            "status 3 (active). BMHR/BM51 removed."),
+                    ("H1P PA0709", "GIN of each employee."),
+                    ("E1P LFB1", "Vendors per PERNR + company code; vendor status assigned as above."),
+                    ("At risk", "Cause added for employees without a usable vendor."),
+                ])
+            if len(addr_grp):                                                                     # v24
+                write_df(xw, addr_grp, "Missing address by EE group")
+                xw.sheets["Missing address by EE group"].column_dimensions["G"].number_format = "0.0%"
+                for _c in xw.sheets["Missing address by EE group"]["G"][1:]:
+                    _c.number_format = "0.0%"
+                add_legend(xw.sheets["Missing address by EE group"], len(addr_grp.columns) + 2, [
+                    ("What this sheet shows", "Active employees in scope (same population as 'Active in scope') grouped by "
+                                              "employee group and subgroup, with how many have no usable permanent / "
+                                              "mailing address (IT0006 subtype 1, the address RPRAPA00 uses for the vendor)."),
+                    ("EE group / EE subgroup", "PERSG / PERSK from the H1P PA0001 record valid today. Meaning: SE16 T501T / T503T"),
+                    ("No address", "No IT0006 subtype 1 record valid today"),
+                    ("Future-dated only", "A record exists but starts after today"),
+                    ("City empty", "Record valid today but the city is blank"),
+                    ("Missing (any)", "Sum of the three"),
+                    ("% missing", "Missing (any) / active employees in scope in that group"),
+                    ("Company codes with most missing", "Where the missing ones sit (company code (count))"),
+                ], steps=[
+                    ("Active in scope", "Took every active, live, non-IS, non-excluded employee."),
+                    ("PA0006", "Checked the address valid today (E1P copy preferred, as RPRAPA00 reads E1P)."),
+                    ("PA0001", "Grouped by employee group and subgroup."),
+                ])
+            if len(addr_cmp):                                                                     # v26
+                write_df(xw, addr_cmp, "Address H1P vs E1P")
+                PROG.note("sheet 'Address H1P vs E1P': %s rows" % format(len(addr_cmp), ","))
+                add_legend(xw.sheets["Address H1P vs E1P"], len(addr_cmp.columns) + 2, [
+                    ("What this sheet shows", "Employees whose IT0006 address valid today differs between H1P and E1P, or "
+                                              "exists in only one system, per address subtype. Only differences are listed. "
+                                              "Vendor creation (RPRAPA00) uses subtype 1 from E1P."),
+                    ("Result", "Missing in E1P (in H1P, not in E1P: replication) / Different: <fields> / Only in E1P"),
+                    ("Address subtype", "IT0006 subtype. Only subtypes that exist in the E1P file are compared; the "
+                                        "others are listed on the Summary."),
+                    ("EE group", "PERSG from H1P PA0001. People Connect lets groups 1, 2 and 9 save without a "
+                                 "Current Mailing / Business address (rule M0240) – check codes in T501T."),
+                    ("Country / Region", "Shown in full (not personal)"),
+                    ("City / postal code / street differ", "Which of these differ – values not shown"),
+                    ("Next step", "Missing / different in E1P: check SM58 in H1P (destination E1PCLNT110) and WE02 in E1P "
+                                  "for the PERNR, then resend after checking with the team."),
+                ], steps=[
+                    ("H1P PA0006 / E1P PA0006", "Record valid today per PERNR + subtype in each system."),
+                    ("Exclusions", "Controlling area SLB8 / employee group 9 removed (as everywhere)."),
+                    ("Compare", "Country, region, postal code, city, street – whichever columns are in both files."),
+                ])
+            if len(bank_cmp):                                                                     # v24
+                write_df(xw, bank_cmp, "Bank H1P vs E1P")
+                PROG.note("sheet 'Bank H1P vs E1P': %s rows" % format(len(bank_cmp), ","))
+                add_legend(xw.sheets["Bank H1P vs E1P"], len(bank_cmp.columns) + 2, [
+                    ("What this sheet shows", "Employees whose IT0009 bank details valid today differ between H1P and E1P, "
+                                              "or exist in only one system – e.g. a change that never reached E1P because the "
+                                              "ALE transfer got stuck (GIN 02199594). Only differences are listed."),
+                    ("Result", "Missing in E1P / Different: <fields> / Only in E1P"),
+                    ("Subtype", "IT0009 subtype. Only subtypes that exist in the E1P file are compared; subtypes E1P never "
+                                "receives are listed on the Summary instead."),
+                    ("Start dates differ", "Yes = the records valid today start on different dates (newer record in one system)"),
+                    ("Account (last 4)", "Masked – last 4 characters only. Leading zeros ignored in the comparison"),
+                    ("Payee differs", "Payee name (EMFTX) differs – value not shown"),
+                    ("Next step", "Missing / different in E1P: check SM58 in H1P and WE02 in E1P, then resend (PFAL) after "
+                                  "checking with the team. Different vendor bank data follows after the next RPRAPA00 run."),
+                ], steps=[
+                    ("H1P PA0009 / E1P PA0009", "Record valid today per PERNR + subtype in each system."),
+                    ("Exclusions", "Controlling area SLB8 / employee group 9 removed (as everywhere)."),
+                    ("Compare", "Bank country, bank key, account number, payment method, payee and reference – whichever "
+                                "columns are in both files."),
+                ])
+            if len(old_cocd):
+                write_df(xw, old_cocd, "Vendor in other CoCd")
+                PROG.note("sheet 'Vendor in other CoCd': %s rows" % format(len(old_cocd), ","))
+                add_legend(xw.sheets["Vendor in other CoCd"], len(old_cocd.columns) + 2, [
+                    ("What this sheet shows", "Active employees with NO vendor in their current company code, but a vendor "
+                                              "with their PERNR in another company code – typically an old company code "
+                                              "after a transfer. ITT posts to the current company code, and an FI posting needs the vendor in that company "
+                                              "code (LFB1), so the expense fails with 'Vendor EV… is not defined in company "
+                                              "code …' (F5 104) until the vendor is extended to it."),
+                    ("Company code", "Current company code (where the vendor is needed)"),
+                    ("All employee vendors / Vendor exists in company codes", "Where the existing vendor(s) are"),
+                    ("Other PERNRs of same GIN (CoCd)", "The person's other PERNRs – shows earlier assignments"),
+                    ("E1P PA0001 vs H1P", "Whether E1P already knows the new company code"),
+                    ("CREA_CC would extend it?", "Whether an RPRAPA00 CREATE variant covers the current company code – if "
+                                                 "yes, the job should extend the existing vendor to it"),
+                    ("Cause (if not OK)", "Main cause from the 'At risk' sheet"),
+                ], steps=[
+                    ("Active in scope", "Took the rows with vendor status 'Vendor only in other company code(s)'."),
+                    ("H1P PA0709", "Added the person's other PERNRs and their company codes."),
+                    ("RPRAPA00 variants", "Checked whether the current company code is in a CREATE variant."),
+                ])
+            if len(disc):
+                write_df(xw, disc, "H1P vs E1P discrepancies")
+                PROG.note("sheet 'H1P vs E1P discrepancies': %s rows" % format(len(disc), ","))
+                add_legend(xw.sheets["H1P vs E1P discrepancies"], len(disc.columns) + 2, [
+                    ("What this sheet shows", "Active employees whose E1P company code differs from H1P, or who are missing "
+                                              "from E1P: likely replication problems (e.g. the cross-country transfers "
+                                              "Punmesh described). Expected differences are excluded: placeholder company "
+                                              "code NONL in E1P, and H1P company codes that don't exist in E1P (T001). "
+                                              "IS PERNRs skipped."),
+                    ("H1P CoCd / E1P CoCd", "Company code valid today in H1P PA0001 / in E1P's copy of PA0001"),
+                    ("Type", "Different company code / Not in E1P at all"),
+                    ("Cross-country?", "Yes = the two company codes are in different countries"),
+                    ("Live ITT (H1P CoCd)", "Liveness result for the H1P company code"),
+                    ("E1P PA0000 vs H1P", "Whether E1P's employment status matches"),
+                    ("Vendor in H1P CoCd / E1P CoCd", "Vendor in E1P LFB1 for PERNR + that company code"),
+                    ("Other PERNRs of same GIN (CoCd)", "The person's other PERNRs"),
+                ], steps=[
+                    ("H1P PA0001 / PA0000", "Active employees with a record valid today (BMHR/BM51 removed)."),
+                    ("E1P PA0001", "Same PERNR in E1P: kept if missing or different company code."),
+                    ("E1P T001", "Removed H1P company codes that do not exist in E1P and E1P company code NONL."),
+                    ("E1P PA0000, LFB1", "Added E1P status and vendor checks for both company codes."),
+                    ("Next step", "Check these PERNRs in WE02/BD87 (HRMD_A) and SM37 (RBDMIDOC / PFAL) in H1P."),
+                ])
+            if len(is_sheet):
+                write_df(xw, is_sheet, "IS PERNRs (skipped)")
+                PROG.note("sheet 'IS PERNRs (skipped)': %s rows" % format(len(is_sheet), ","))
+                add_legend(xw.sheets["IS PERNRs (skipped)"], len(is_sheet.columns) + 2, [
+                    ("What this sheet shows", "International-assignment PERNRs (company codes BMHR / BM51) in a live rule. "
+                                              "They are skipped in all checks as agreed with the team – the person's local "
+                                              "PERNR carries the vendor. Listed only for reference."),
+                    ("Other PERNRs of same GIN (CoCd)", "The person's local PERNR(s) – those are checked instead"),
+                    ("Employee vendor(s) found", "Vendors with the IS PERNR in E1P LFB1 (normally none)"),
+                ], steps=[
+                    ("H1P PA0001", "Employees whose company code valid today is BMHR or BM51 and whose liveness is Yes."),
+                    ("H1P PA0000, PA0709, E1P LFB1", "Added status, GIN, other PERNRs and vendors."),
+                ])
+            if have_ven:
+                write_df(xw, cov, "Coverage by CoCd")
+                PROG.note("sheet 'Coverage by CoCd': %s rows" % format(len(cov), ","))
+            if len(pairs):
+                write_df(xw, pairs, "CoCd H1P vs E1P")
+                PROG.note("sheet 'CoCd H1P vs E1P': %s rows" % format(len(pairs), ","))
+                add_legend(xw.sheets["CoCd H1P vs E1P"], len(pairs.columns) + 2, [
+                    ("What this sheet shows", "Only employees whose company code in E1P's copy of PA0001 differs from H1P, "
+                                              "grouped by company-code pair. Employees with the same company code in both "
+                                              "systems are not listed."),
+                    ("H1P CoCd", "Company code in H1P (PA0001, current record)"),
+                    ("E1P CoCd", "Company code the same PERNR has in E1P's copy of PA0001"),
+                    ("Type", "Placeholder NONL (expected) / H1P company code not in E1P (T001) / Real "
+                             "discrepancy – check IDoc/ALE. Only the last type is a transfer problem."),
+                    ("Employees", "Number of employees with this pair, any employment status"),
+                    ("Active", "Of those, how many are active (employment status 3)"),
+                    ("Vendor in E1P CoCd", "A count, not true/false: how many of these employees have an employee "
+                                           "vendor (E1P LFB1-PERNR) in the E1P company code"),
+                    ("Vendor in H1P CoCd", "A count: how many have an employee vendor in E1P LFB1 for the H1P company code"),
+                    ("How to read it", "Many employees in one pair = systematic mapping (e.g. company codes not set up in "
+                                       "E1P parked under a placeholder such as NONL). A few employees spread over many "
+                                       "pairs = stale or failed IDoc updates."),
+                ], steps=[
+                    ("H1P PA0001", "Took each employee's record valid today and read the company code (BUKRS) → 'H1P CoCd'. "
+                                   "PERNRs are compared without leading zeros."),
+                    ("H1P PA0000", "Read the employment status valid today; status 3 = active → 'Active'."),
+                    ("E1P PA0001", "Looked up the same PERNR in E1P's copy of PA0001 (record valid today) → 'E1P CoCd'. "
+                                   "Kept only employees where the E1P company code differs from H1P."),
+                    ("E1P LFB1", "Read all employee vendors (vendor, company code, LFB1-PERNR). For each employee checked "
+                                 "whether a vendor exists for PERNR + E1P CoCd and for PERNR + H1P CoCd, then counted them."),
+                    ("Result", "Grouped the employees by the pair H1P CoCd → E1P CoCd and counted employees, active "
+                               "employees and vendors per pair; sorted by number of employees."),
+                ])
+            if have_ven and (dup > 1).any():
+                dd = link[link.set_index(["PERNR", "CoCd"]).index.isin(dup[dup > 1].index)]
+                (dd.groupby(["PERNR", "CoCd"])
+                   .agg(Vendors=("Vendor", lambda x: ", ".join(sorted(set(x)))),
+                        Blocked=("Blocked", "sum"), Deleted=("Deleted", "sum"))
+                   .reset_index().assign(**{"H1P status": lambda t: t["PERNR"].map(status_flag)})
+                   .to_excel(xw, sheet_name="Duplicate vendors", index=False))
+                nxt = add_legend(xw.sheets["Duplicate vendors"], 8, [
+                    ("What this sheet shows", "Every PERNR + company code combination where E1P LFB1 has more than one "
+                                              "employee vendor. There should be exactly one: RPRAPA00 looks up the vendor "
+                                              "by LFB1-PERNR + company code and fails with 'Multiple vendor IDs exist' "
+                                              "when it finds more than one."),
+                    ("PERNR", "Personnel number, taken from LFB1-PERNR on the vendors"),
+                    ("CoCd", "Company code of the vendor (LFB1-BUKRS)"),
+                    ("Vendors", "All vendor numbers carrying this PERNR in this company code"),
+                    ("Blocked", "How many of them have a posting block (LFB1-SPERR)"),
+                    ("Deleted", "How many are marked for deletion (LFB1-LOEVM)"),
+                    ("H1P status", "The employee's current status in H1P (active, leaver…)"),
+                    ("How to read it", "2–3 vendors = real duplicate (e.g. old E + GIN vendor + new EV+PERNR vendor, "
+                                       "or an EV vendor of an earlier PERNR): keep one, block / mark the others for "
+                                       "deletion. Dozens of vendors on one PERNR (e.g. 18234) = PERNR field filled "
+                                       "wrongly on unrelated vendors, not one person."),
+                ], steps=[
+                    ("E1P LFB1", "Read all employee vendors: vendor (LIFNR), company code (BUKRS), PERNR, posting block "
+                                 "(SPERR) and deletion flag (LOEVM). PERNRs are compared without leading zeros. If LFB1-PERNR "
+                                 "is empty, the PERNR is taken from an EV + PERNR vendor number instead (not from old E vendors: their digits are the GIN, not a PERNR)."),
+                    ("Count", "Counted the distinct vendors per PERNR + company code and kept only combinations with "
+                              "more than one vendor."),
+                    ("Flags", "Counted how many of those vendors are blocked or marked for deletion."),
+                    ("H1P PA0000", "Added the employee's employment status valid today in H1P → 'H1P status'."),
+                ])
+                add_block(xw.sheets["Duplicate vendors"], 8, nxt,
+                          ["Vendors found", "Create run (XK01)", "Change run (XK02)"], [
+                    ("0", "Write a create record. In this setup the new vendor number is EV + PERNR (e.g. EV80202040). "
+                          "If 'extend company codes' (CREA_CC) is on and the PERNR has a vendor in another company code, "
+                          "it writes an extend record for that existing vendor instead.", "Nothing to change"),
+                    ("1", "Skip: the vendor already exists", "Write a change record for that vendor"),
+                    ("2+", "Error 'Multiple vendor IDs exist'", "Same error"),
+                    ("Then", "RFBIKR00 reads the file and checks each record against the database before building the "
+                             "batch input session. A create record for a vendor number that already exists (FB104/FB125) "
+                             "cancels the whole job, e.g. US07 on 25 Nov 2026 (EV80202040 in US01).", ""),
+                ], intro=("How RPRAPA00 finds the vendor",
+                          "The lookup is on the PERNR, not the vendor number: for each selected employee RPRAPA00 searches "
+                          "E1P LFB1 for PERNR = <employee> AND company code = <company code>. What it does next depends "
+                          "on how many vendors that search returns (table below). This is why this sheet matters: two or "
+                          "more vendors with the same PERNR in one company code block the employee's vendor updates, and "
+                          "a vendor without the right PERNR is not found, so RPRAPA00 tries to create it again."))
+            if len(var):
+                var[["Variant", "Mode", "Company codes", "CREA_CC", "Bank subtype", "Address subtype", "NO_9_OK",
+                     "Test run", "Session", "File name", "Create work file only", "Used by a job (TBTCP)",
+                     "Variants with the same file name (as printed)",
+                     "Company codes also in another CREATE variant"]].to_excel(xw, sheet_name="RPRAPA00 variants", index=False)
+                add_legend(xw.sheets["RPRAPA00 variants"], 16, [
+                    ("What this sheet shows", "Every RPRAPA00 variant from the SE38 variant print: what it does and which "
+                                              "company codes, work file and batch input session it uses."),
+                    ("Mode", "CREATE (Initial setup) / CHANGE / REFRESH / DAILY / LOCK"),
+                    ("File name", "Work file RPRAPA00 writes and RFBIKR00 reads. The variant PRINT cuts long names at about "
+                                  "45 characters (e.g. 'InitialLoad_US…'): check the full name in SE38 before concluding "
+                                  "that two variants share a file."),
+                    ("Create work file only", "X = RPRAPA00 only writes the file; a separate job (Redwood S02) must start "
+                                              "RFBIKR00. Without X, RPRAPA00 starts RFBIKR00 itself on the same server."),
+                    ("Variants with the same file name (as printed)", "Other variants that write a file with the same "
+                                                                      "(printed) name – a later run overwrites the earlier one."),
+                    ("Used by a job (TBTCP)", "Yes = a scheduled job step runs RPRAPA00 with this variant (from the TBTCP "
+                                              "extract in the folder). Unused variants are ignored in the duplicate check."),
+                    ("Company codes also in another CREATE variant", "Company codes that two create variants cover – two "
+                                                                     "chains can create a vendor for the same employee "
+                                                                     "(duplicate vendors / FB104 aborts)."),
+                ])
+            if len(err_sum):
+                write_df(xw, err_sum, "Error summary")
+                PROG.note("sheet 'Error summary': %s rows" % format(len(err_sum), ","))
+            (err_out if len(err_out) else pd.DataFrame({"Info": ["No errors file found (name must contain 'error')"]})
+             ).to_excel(xw, sheet_name="Error check", index=False)
+            if len(extracts):
+                write_df(xw, extracts, "Extracts used")
+                PROG.note("sheet 'Extracts used': %s rows" % format(len(extracts), ","))
+                add_legend(xw.sheets["Extracts used"], len(extracts.columns) + 2, [
+                    ("What this sheet shows", "Every extract the script read, and when it was pulled. All results are "
+                                              "only as current as the oldest extract they use."),
+                    ("Pulled", "Date in the file name if it has one (e.g. _20261126), otherwise the file's last-modified "
+                               "date on this computer – usually the day it was exported. Name new extracts with the date "
+                               "to make this exact."),
+                    ("Age (days)", "Days between the extract date and the run date. 'Valid today' checks use the run date, "
+                                   "so an old extract can miss hires, transfers or vendors created since."),
+                    ("How to read it", "Extracts pulled on different days can disagree, e.g. a vendor created after the "
+                                       "LFB1 extract shows as missing. Re-pull the oldest ones before sending results."),
+                ])
+            if not _light:                                           # v28f: reference sheets – full only
+                write_df(xw, unknown, "Not live or not in table")
+                PROG.note("sheet 'Not live or not in table': %s rows" % format(len(unknown), ","))
+                add_legend(xw.sheets["Not live or not in table"], 6, [
+                    ("What this sheet shows", "Employees whose company code is NOT in scope for ITT, grouped by company code. "
+                                              "In-scope employees (liveness result Yes) are deliberately left out – they are "
+                                              "analysed on 'Coverage by CoCd' and 'At risk'. This sheet shows what was excluded "
+                                              "and how many active people that affects."),
+                    ("Company code", "Employee's company code in H1P (PA0001 record valid today)"),
+                    ("Liveness result", "NO = the company code is in ZHUM_LIVENESS but 'Live ITT' is not ticked. "
+                                        "Not in table = the company code does not appear in ZHUM_LIVENESS at all. "
+                                        "No matching rule = the company code is in the table, but only with rules for other "
+                                        "org values (personnel area / subarea …) than the employee's."),
+                    ("Employees (all statuses)", "Number of employees in this company code, including leavers"),
+                    ("of which active", "Of those, how many have employment status 3 (active) today in H1P PA0000"),
+                    ("How to read it", "Active employees in a NO / Not in table company code get no ITT vendor by design. "
+                                       "Check the top rows with the business: if they should be live, ZHUM_LIVENESS needs "
+                                       "updating."),
+                ], steps=[
+                    ("ZHUM_LIVENESS", "Read the liveness rules per company code (with optional personnel area / subarea "
+                                      "etc.); 'Live ITT' ticked = in scope."),
+                    ("H1P PA0001", "Took each employee's record valid today: company code and org fields."),
+                    ("Match", "Applied the most specific matching liveness rule to each employee → Yes / NO / No matching "
+                              "rule; company code not in the table → Not in table."),
+                    ("H1P PA0000", "Read the employment status valid today; status 3 = active."),
+                    ("Result", "Kept only employees whose result is not Yes, then counted employees and active employees "
+                               "per company code and result; sorted by active employees."),
+                ])
+                lv = live.copy()
+                for dc in ("Start", "End"):
+                    if dc in lv.columns:   # show SAP's open end date as 9999-12-31 instead of the technical 2262-04-11
+                        lv[dc] = lv[dc].map(lambda d: "" if pd.isna(d) else
+                                            ("9999-12-31" if d >= pd.Timestamp("2262-01-01") else d.strftime("%Y-%m-%d")))
+                write_df(xw, lv, "Liveness (as read)")
+                PROG.note("sheet 'Liveness (as read)': %s rows" % format(len(lv), ","))
+                add_legend(xw.sheets["Liveness (as read)"], len(lv.columns) + 2, [
+                    ("What this sheet shows", "The ZHUM_LIVENESS table exactly as the script understood it – one row per "
+                                              "liveness rule. Use it to check that the extract was read correctly."),
+                    ("CoCd / Country", "Company code and country of the rule"),
+                    ("WERKS … GSBER", "Optional org fields (personnel area, subarea, employee group / subgroup, payroll "
+                                      "area, business area). Blank = the rule applies to every value."),
+                    ("Start / End", "Validity of the rule; 9999-12-31 = open-ended"),
+                    ("Live ITT / Live on EC / Live on PY", "The liveness flags. The script uses 'Live ITT' to decide whether "
+                                                           "an employee is in scope."),
+                    ("Specificity", "How many org fields the rule fills in (0 = whole company code). When several rules fit an "
+                                    "employee, the one with the highest specificity wins – e.g. a rule for one personnel area "
+                                    "overrides the company-code-level rule."),
+                ], steps=[
+                    ("ZHUM_LIVENESS", "Read the extract; kept only rules valid today."),
+                    ("Specificity", "Counted the filled org fields per rule and sorted each company code's rules from most to "
+                                    "least specific."),
+                    ("Used by", "Every employee is matched against these rules (see 'Not live or not in table' for the "
+                                "employees whose result is not Yes)."),
+                ])
+            if len(active_scope):                                     # v24
+                write_dashboard(xw, full_scope)
+            write_categories(xw)                                      # v28
+            _wb = xw.book                                             # v28: right after the Dashboard / detail
+            _wb.move_sheet("Categories explained",
+                           offset=min(2, len(_wb.sheetnames) - 1) - _wb.sheetnames.index("Categories explained"))
+            PROG.note("formatting sheets (freeze header, filters, column widths)")
+            from openpyxl.styles import Alignment as _A, Font as _F
+            for ws in xw.book.worksheets:
+                if ws.title in DASH_SHEETS:                               # v24: Dashboard keeps its own layout
                     continue
-                data_w = max((len(str(c.value)) for c in col[1:] if c.value is not None), default=0)
-                head_w = min(len(str(hdr.value or "")), 28)
-                ws.column_dimensions[letter].width = min(max(10, data_w + 2, head_w + 4), 60)
-            ws.row_dimensions[1].height = 45
-            if ws.max_row > 1:
-                ws.auto_filter.ref = ws.dimensions
-    PROG.note("workbook saved")
-    print(f"\nDone: {out}")
+                ws.freeze_panes = "A2"
+                keep = LEGEND_COLS.get(ws.title, {})
+                # v21 layout: bold, wrapped header row; data columns sized to their values (header wraps instead of
+                # making the column wide); explanation tables keep their fixed widths and wrapped text
+                for col in ws.iter_cols(min_row=1, max_row=min(ws.max_row, 200)):
+                    idx = col[0].column
+                    letter = col[0].column_letter
+                    hdr = col[0]
+                    if hdr.value is not None:
+                        hdr.font = _F(name="Calibri", size=11, bold=True)
+                        hdr.alignment = _A(wrap_text=True, vertical="center",
+                                           horizontal="left" if idx in keep else "center")
+                    if idx in keep:
+                        ws.column_dimensions[letter].width = keep[idx]
+                        continue
+                    data_w = max((len(str(c.value)) for c in col[1:] if c.value is not None), default=0)
+                    head_w = min(len(str(hdr.value or "")), 28)
+                    ws.column_dimensions[letter].width = min(max(10, data_w + 2, head_w + 4), 60)
+                ws.row_dimensions[1].height = 45
+                if ws.max_row > 1:
+                    ws.auto_filter.ref = ws.dimensions
+        PROG.note("workbook saved")
+        print(f"\nDone: {out}")
+    summary = _orig["summary"]
     for _it, _v in zip(summary["Item"], summary["Value"]):
         print(f"{str(_it):<85} {_v}")
     PROG.done()
