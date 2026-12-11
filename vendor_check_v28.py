@@ -979,7 +979,7 @@ def write_dashboard(xw, active_scope):
                        .reset_index(drop=True))
     if _fv:
         _n = max(len(f_) for f_ in _fv)
-        fvs = pd.concat([f_.astype(object).reindex(range(_n)).fillna("") for f_ in _fv], axis=1)
+        fvs = pd.concat([f_.astype(object).reindex(range(_n)).where(lambda x: x.notna(), "") for f_ in _fv], axis=1)
         fvs.to_excel(xw, sheet_name="Filter values", index=False)
     xw.sheets["live_pop"].sheet_state = "hidden"
     LP = "live_pop!"
