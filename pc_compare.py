@@ -174,6 +174,7 @@ def main():
     f1 = V.find_file(folder, "pa0001", True, e1p=False)
     f9 = V.find_file(folder, "pa0009", False, e1p=False)
     f9e = V.find_file(folder, "pa0009", False, e1p=True)
+    f1e = V.find_file(folder, "pa0001", False, e1p=True)
 
     # ---------------- PC
     pc = read_pc(f_pc)
@@ -210,6 +211,18 @@ def main():
         a = a[(b <= TODAY) & (e >= TODAY)]
     a = a[a["PERNR"] != ""].drop_duplicates("PERNR", keep="last")
     asg = {p: (c, eg, k) for p, c, eg, k in zip(a["PERNR"], a["CoCd"], a["EEG"], a["KOKRS"])}
+    # v4: E1P company code today (third step of the chain)
+    e1p_cc = {}
+    if f1e:
+        pe = V.read_table(f1e)
+        cep, ceb = V.pick(pe, "pernr"), V.pick(pe, "cocd")
+        ces, cee = V.pick(pe, "begda", required=False), V.pick(pe, "endda", required=False)
+        ea = pd.DataFrame({"PERNR": pe[cep].map(V.norm_pernr), "CoCd": pe[ceb].astype(str).str.strip().str.upper()})
+        if ces and cee:
+            ea = ea[(pe[ces].map(V.to_date) <= TODAY) & (pe[cee].map(V.to_date) >= TODAY)]
+        ea = ea[ea["PERNR"] != ""].drop_duplicates("PERNR", keep="last")
+        e1p_cc = dict(zip(ea["PERNR"], ea["CoCd"]))
+        print(f"   E1P PA0001: {len(e1p_cc):,} PERNRs with a company code valid today")
     # v2: People Connect 'Person Id' is NOT the GIN; 'worker' is the PERNR of the employment (checked on real data:
     # most worker values are H1P PERNRs). Link each PC person to H1P through the worker IDs on its own rows.
     pc["W"] = pc["worker"].map(V.norm_pernr)
@@ -325,7 +338,36 @@ def main():
             grp = "Known – EE group 1 / 2"
         else:
             grp = "Main – other EE groups"
-        rows.append({"PC Person Id": gin, "Matched via": how,
+        # v4: where does the chain PC -> H1P -> E1P first break?
+        e_cc = e1p_cc.get(pernr, "") if pernr else ""
+        if res.startswith(("0 ", "1x ")):
+            stage, h_e = "Not assessed (out of scope / can't be linked)", ""
+        else:
+            if not pernr or not cur_asg:
+                h_e = ""
+            elif not e1p_cc:
+                h_e = "n/a (no E1P PA0001 file)"
+            elif not e_cc:
+                h_e = "Not in E1P"
+            elif e_cc != h_cc:
+                h_e = "Company code differs H1P vs E1P"
+            elif e_res.startswith(("Missing", "Different")):
+                h_e = "Bank: " + e_res
+            else:
+                h_e = "Same"
+            if res.startswith("3n "):
+                stage = "H1P company code NONL (to confirm)"
+            elif res.startswith(("1 ", "2 ", "3 ", "4 ", "5 ", "6 ")):
+                stage = "PC → H1P differs"
+            elif h_e not in ("Same", "", "n/a (no E1P PA0001 file)"):
+                stage = "H1P → E1P differs"
+            elif res.startswith("7 "):
+                stage = "PC has no expense bank (rest agrees)"
+            else:
+                stage = "All agree (PC = H1P = E1P)"
+        rows.append({"Where it differs": stage, "H1P vs E1P": h_e,
+                     "E1P company code": e_cc,
+                     "PC Person Id": gin, "Matched via": how,
                      "H1P GIN": gin_of_pernr.get(pernr, "") if pernr else "", "Requirement group": grp, "PC company code": cocd,
                      "PC EE group": pc_eeg, "H1P PERNR(s)": ", ".join(pern),
                      "H1P PERNR used": pernr, "H1P company code": h_cc, "H1P EE group": h_eeg,
@@ -352,7 +394,7 @@ def main():
                           f"external code), IBAN, bank country, payee. Values never shown – only same / differs."),
         ("Counting rule", "Each row is counted once, at the FIRST break (1 → 7). Results 1–2 are replication "
                           "(People Connect → H1P), not vendor issues."),
-        ("Files used", ", ".join(p.name for p in (f_pc, f709, f1, f9, f9e) if p)),
+        ("Files used", ", ".join(p.name for p in (f_pc, f709, f1, f9, f1e, f9e) if p)),
     ], columns=["Item", "Value"])
 
     # ---------------- v3 diagnostics: facts behind the two big results (codes / shapes only, no personal data)
@@ -386,13 +428,39 @@ def main():
     print("\nDiagnostics (MAIN group):")
     for k, v in diag:
         print(f"   {k:<105} {v}")
+    # v4: the chain PC -> H1P -> E1P in one filterable sheet + stage counts
+    chain_cols = ["Where it differs", "Result (first break)", "H1P vs E1P", "Requirement group", "PC Person Id",
+                  "H1P PERNR used", "PC company code", "H1P company code", "E1P company code", "PC EE group",
+                  "H1P EE group", "E1P IT0009 sub 2 vs H1P", "Account number (masked)", "Matched via"]
+    chain = out[chain_cols].rename(columns={"Result (first break)": "PC vs H1P",
+                                            "E1P IT0009 sub 2 vs H1P": "Bank H1P vs E1P (IT0009 sub 2)"})
+    order = ["PC → H1P differs", "H1P company code NONL (to confirm)", "H1P → E1P differs", "PC has no expense bank (rest agrees)",
+             "All agree (PC = H1P = E1P)", "Not assessed (out of scope / can't be linked)"]
+    chain = chain.assign(_o=chain["Where it differs"].map({k: i for i, k in enumerate(order)})) \
+                 .sort_values(["_o", "Requirement group", "PC vs H1P", "PC company code"]).drop(columns="_o")
+    stages = (main_["Where it differs"].value_counts().reindex(order, fill_value=0).reset_index())
+    stages.columns = ["Where it differs (MAIN group)", "Rows"]
+    about = pd.DataFrame([
+        ("Data sources", "People Connect (PC) export → H1P extracts (PA0709, PA0001, PA0009) → E1P extracts "
+                         "(PA0001, PA0009). PC is the source system; H1P is fed from PC (BIB); E1P from H1P (ALE)."),
+        ("What is compared", "PC → H1P: person found, company code, EE group, expense bank (PC EXPENSES = IT0009 "
+                             "subtype 2). H1P → E1P: person found, company code, IT0009 subtype 2."),
+        ("How to use", "Sheet 'PC → H1P → E1P': filter 'Where it differs' for the step, then 'PC vs H1P' or "
+                       "'H1P vs E1P' for the detail. Account numbers are masked."),
+    ], columns=["About this comparison", ""])
+    print("\nWhere the chain differs – MAIN group:")
+    print(stages.to_string(index=False))
     outf = folder / f"PC_vs_H1P_{TODAY:%Y%m%d}.xlsx"
     with pd.ExcelWriter(outf, engine="openpyxl") as xw:
-        pop.to_excel(xw, sheet_name="Summary", index=False)
-        by.to_excel(xw, sheet_name="Summary", index=False, startrow=len(pop) + 3)
+        about.to_excel(xw, sheet_name="Summary", index=False)
+        stages.to_excel(xw, sheet_name="Summary", index=False, startrow=len(about) + 2)
+        r0 = len(about) + len(stages) + 5
+        pop.to_excel(xw, sheet_name="Summary", index=False, startrow=r0)
+        by.to_excel(xw, sheet_name="Summary", index=False, startrow=r0 + len(pop) + 3)
         if diag:
             pd.DataFrame(diag, columns=["Diagnostic (main group)", "Value"]).to_excel(
-                xw, sheet_name="Summary", index=False, startrow=len(pop) + len(by) + 7)
+                xw, sheet_name="Summary", index=False, startrow=r0 + len(pop) + len(by) + 7)
+        chain.to_excel(xw, sheet_name="PC → H1P → E1P", index=False)
         out.to_excel(xw, sheet_name="PC vs H1P", index=False)
         legend = pd.DataFrame([
             ("0 Company code not in H1P", "The PC company code has no employees in H1P today – it is run in another "
@@ -421,6 +489,8 @@ def main():
         legend.to_excel(xw, sheet_name="Legend", index=False)
         for ws in xw.book.worksheets:
             ws.freeze_panes = "A2"
+            if ws.title in ("PC → H1P → E1P", "PC vs H1P"):
+                ws.auto_filter.ref = ws.dimensions
             for c in ws.columns:
                 ws.column_dimensions[c[0].column_letter].width = 28
         xw.book["Summary"].column_dimensions["B"].width = 110
