@@ -1425,7 +1425,7 @@ def write_dashboard(xw, active_scope):
     if len(top):
         bar_chart("Company codes with the most missing vendors", list(range(f7, f7 + len(top))), "I",
                   f"M{f7 - 3}", nxt)
-    PROG.note("sheet 'Dashboard': %s missing vendors, %d sections, charts on hidden 'chart_data'" % (format(len(det), ","), 7))
+    PROG.note("sheet 'Dashboard': %s missing vendors, %d sections, charts on hidden 'chart_data'" % (format(len(det), ","), 10))
 
     # Dashboard first, detail second; open on the Dashboard; Excel recalculates the formulas on open
     wb = xw.book
