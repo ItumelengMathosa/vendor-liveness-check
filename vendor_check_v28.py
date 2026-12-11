@@ -1207,6 +1207,96 @@ def write_dashboard(xw, active_scope):
              group=COUNTRY_NAMES.get(str(ctry).upper(), ctry))
     end7 = f7 + max(len(top), 1)
 
+    # ---- v28j: WHERE do the issues happen? (concentration by country / company code; counts follow the filters)
+    MISS = f'{COL["vstat"]},"Missing*",{COL["cstat"]},"<>Successful"'      # still missing (not created since)
+    dm = det[det["Vendor status"].astype(str).str.startswith("Missing") & (det["Creation status"] != "Successful")]
+    dm = dm.assign(Country=dm["Country"].fillna("").astype(str), **{"Company code": dm["Company code"].astype(str)})
+    cname = lambda c: f"{c} {COUNTRY_NAMES.get(str(c).upper(), '')}".strip()
+
+    # section 8: one row per issue – is it concentrated in one country / company code?
+    r = end7 + 3
+    section(r, "8. Is an issue concentrated? (issue → where it happens; vendors still missing)")
+    put(f"B{r + 1}", "Top country / company code = where the issue is most frequent in the main group. "
+                     "Share and count follow the filters. 'Local' = 60%+ of the cases in one country / company code (5+ cases) – "
+                     "look at that country's / company code's configuration first.", 8, color=MUTED)
+    header(r + 2, [(f"B{r + 2}:F{r + 2}", "Specific issue", "left"), (f"G{r + 2}", "Missing", "right"),
+                   (f"H{r + 2}", "Top country", "left"), (f"I{r + 2}", "Share", "right"),
+                   (f"J{r + 2}", "Top CoCd", "left"), (f"K{r + 2}", "Share", "right"),
+                   (f"L{r + 2}", "Pattern", "left")])
+    f8 = r + 3
+    iss = dm["Specific issue"].astype(str).value_counts().head(15) if len(dm) else pd.Series(dtype=int)
+    if not len(iss):
+        put(f"B{f8}", "None in this run", 10, color=MUTED, v="center")
+    for i, (isv, _) in enumerate(iss.items()):
+        rr = f8 + i
+        sub = dm[dm["Specific issue"].astype(str) == isv]
+        tc = sub["Country"].value_counts().index[0]
+        tk = sub["Company code"].value_counts().index[0]
+        body(rr, isv, [("G", f'=COUNTIFS({MISS},{COL["issue"]},B{rr}{MAINC})', "#,##0"),
+                       ("I", f'=IFERROR(COUNTIFS({MISS},{COL["issue"]},B{rr},{COL["ctry"]},"{tc}"{MAINC})/G{rr},0)', "0%"),
+                       ("K", f'=IFERROR(COUNTIFS({MISS},{COL["issue"]},B{rr},{COL["cocd"]},"{tk}"{MAINC})/G{rr},0)', "0%")])
+        put(f"H{rr}", tc, 10, v="center")
+        put(f"J{rr}", tk, 10, v="center")
+        c = put(f"L{rr}", f'=IF(G{rr}=0,"",IF(MAX(I{rr},K{rr})>=0.6,IF(G{rr}>=5,"Local: "&'
+                          f'IF(K{rr}>=0.6,J{rr},H{rr}),"Local (few cases)"),"Spread"))', 10, True, v="center")
+    end8 = f8 + max(len(iss), 1)
+    if len(iss):
+        from openpyxl.formatting.rule import FormulaRule
+        ws.conditional_formatting.add(f"L{f8}:L{end8 - 1}", FormulaRule(
+            formula=[f'LEFT(L{f8},5)="Local"'], font=Font(name=FONT, bold=True, color="C62828"),
+            fill=PatternFill("solid", fgColor="FDECEA")))
+
+    # section 9: heat map – top issues x top countries
+    r = end8 + 3
+    top_i = list(iss.index[:8])
+    top_c = list(dm["Country"].value_counts().index[:6]) if len(dm) else []
+    section(r, "9. Heat map – issue x country (top 8 issues, top 6 countries of the main group)")
+    ccols = ["G", "H", "I", "J", "K", "L"][:len(top_c)]
+    header(r + 2, [(f"B{r + 2}:F{r + 2}", "Specific issue", "left")] +
+           [(f"{cl}{r + 2}", ct, "right") for cl, ct in zip(ccols, top_c)])
+    f9 = r + 3
+    for i, isv in enumerate(top_i):
+        rr = f9 + i
+        body(rr, isv, [(cl, f'=COUNTIFS({MISS},{COL["issue"]},B{rr},{COL["ctry"]},"{ct}"{MAINC})', "#,##0")
+                       for cl, ct in zip(ccols, top_c)])
+    end9 = f9 + max(len(top_i), 1)
+    if top_i and ccols:
+        from openpyxl.formatting.rule import ColorScaleRule
+        ws.conditional_formatting.add(f"G{f9}:{ccols[-1]}{end9 - 1}", ColorScaleRule(
+            start_type="num", start_value=0, start_color="FFFFFF", end_type="max", end_color="F4A582"))
+    else:
+        put(f"B{f9}", "None in this run", 10, color=MUTED, v="center")
+
+    # section 10: company code → its top 3 issues
+    r = end9 + 3
+    section(r, "10. Top company codes and their top 3 issues (company code → what goes wrong)")
+    header(r + 2, [(f"B{r + 2}:F{r + 2}", "Company code / issue", "left"), (f"G{r + 2}", "Missing", "right"),
+                   (f"H{r + 2}", "% of CoCd", "right")])
+    rr = r + 3
+    tops = dm["Company code"].value_counts().head(10) if len(dm) else pd.Series(dtype=int)
+    if not len(tops):
+        put(f"B{rr}", "None in this run", 10, color=MUTED, v="center")
+        rr += 1
+    for cc, _ in tops.items():
+        ctry = dm.loc[dm["Company code"] == cc, "Country"].iloc[0]
+        hdr = rr
+        put(f"B{hdr}", cc, 10, True, v="center")
+        put(f"C{hdr}", COUNTRY_NAMES.get(str(ctry).upper(), ctry), 10, True, MUTED, v="center")
+        put(f"G{hdr}", f'=COUNTIFS({MISS},{COL["cocd"]},B{hdr}{MAINC})', 10, True, fmt="#,##0", h="right")
+        for col_ in "BCDEFGH":
+            ws[f"{col_}{hdr}"].fill = card_fill
+        rr += 1
+        for isv in dm.loc[dm["Company code"] == cc, "Specific issue"].astype(str).value_counts().index[:3]:
+            put(f"C{rr}", isv, 10, v="center")
+            merge(f"C{rr}:F{rr}")
+            put(f"G{rr}", f'=COUNTIFS({MISS},{COL["cocd"]},$B${hdr},{COL["issue"]},C{rr}{MAINC})', 10,
+                fmt="#,##0", h="right")
+            put(f"H{rr}", f"=IFERROR(G{rr}/G${hdr},0)", 10, fmt="0%", h="right")
+            rr += 1
+    put(f"B{rr}", "Issues named per company code are the top 3 of the main group; counts follow the filters. "
+                  "EE group view: section B. People: filter 'Missing Vendors Detail' on Company code / Specific issue.",
+        8, color=MUTED)
+
     # KPI cards (rows 5-7)
     cards = [("B", "C", "Active employees – current view", f"={G_ALL}", "all vendor statuses", INK),
              ("D", "E", "Missing in E1P", f'=COUNTIFS({COL["vstat"]},"Missing*"{MAINC})',
