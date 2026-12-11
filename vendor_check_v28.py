@@ -894,14 +894,24 @@ def write_dashboard(xw, active_scope):
     P_IS = 13                                           # row of the IS PERNR switch (column O)
     P_K0, P_K1 = P_IS + 1, P_IS + len(_kok_vals)        # controlling-area rows
     P_E0, P_E1 = P_K1 + 1, P_K1 + len(_eeg_vals)        # EE-group rows
+    P_TXT = [("Company code", P_E1 + 3), ("Country", P_E1 + 4), ("Cost center", P_E1 + 5)]   # v28h: typed lists
+    P_END = P_E1 + 5
 
-    def inview(r, e, k, i):
+    def txt_ok(x, r, prow):
+        """Typed-list filter: mode in N (All / Only these / Exclude these), comma-separated values in O."""
+        D = "Dashboard!"
+        lst = f'","&SUBSTITUTE(SUBSTITUTE({D}$O${prow}," ",""),";",",")&","'
+        return (f'OR({D}$N${prow}="All",TRIM({D}$O${prow})="",'
+                f'IF({D}$N${prow}="Only these",1,0)=IF(ISNUMBER(SEARCH(","&{x}{r}&",",{lst})),1,0))')
+
+    def inview(r, e, k, i, c, n, t):
         """Excel formula: 1 if the row is in the current Live-filter view, else 0."""
         D = "Dashboard!"
         return (f'=IF(AND(OR({i}{r}<>"Yes",{D}$O${P_IS}="Include"),'
                 f'IFERROR(INDEX({D}$O${P_K0}:$O${P_K1},MATCH({k}{r},{D}$N${P_K0}:$N${P_K1},0)),"Include")="Include",'
-                f'IFERROR(INDEX({D}$O${P_E0}:$O${P_E1},MATCH({e}{r},{D}$N${P_E0}:$N${P_E1},0)),"Include")="Include"),1,0)')
-    det["In current view (Dashboard filters)"] = [inview(r, "N", "Q", "S") for r in range(2, len(det) + 2)]
+                f'IFERROR(INDEX({D}$O${P_E0}:$O${P_E1},MATCH({e}{r},{D}$N${P_E0}:$N${P_E1},0)),"Include")="Include",'
+                + ",".join(txt_ok(x, r, pr) for x, (_, pr) in zip((c, n, t), P_TXT)) + "),1,0)")
+    det["In current view (Dashboard filters)"] = [inview(r, "N", "Q", "S", "C", "D", "R") for r in range(2, len(det) + 2)]
     LEGEND_COLS.setdefault(DETAIL, {})[det.columns.get_loc("In current view (Dashboard filters)") + 1] = 14
     write_df(xw, det, DETAIL)
     det_all = det
@@ -951,10 +961,26 @@ def write_dashboard(xw, active_scope):
         "EE group": active_scope["EE group"].astype(str).replace(_rep) if "EE group" in active_scope else "(blank)",
         "Controlling area": active_scope["Controlling area"].astype(str) if "Controlling area" in active_scope else "",
         "IS PERNR": active_scope["IS PERNR (BMHR/BM51)"] if "IS PERNR (BMHR/BM51)" in active_scope else "No",
-        "Vendor status": active_scope["Vendor status"].astype(str)})
+        "Vendor status": active_scope["Vendor status"].astype(str),
+        "Company code": active_scope["Company code"].astype(str),
+        "Country": active_scope["Country"].fillna("").astype(str),
+        "Cost center": active_scope["Cost center"].astype(str) if "Cost center" in active_scope else ""})
     _pop = _pop.groupby(list(_pop.columns)).size().reset_index(name="Employees")
-    _pop["In view"] = [inview(r, "A", "B", "C") for r in range(2, len(_pop) + 2)]
+    _pop["In view"] = [inview(r, "A", "B", "C", "E", "F", "G") for r in range(2, len(_pop) + 2)]
     _pop.to_excel(xw, sheet_name="live_pop", index=False)
+    # v28h: every value the typed filters accept, with counts (to copy into the Dashboard)
+    _fv = []
+    for col_ in ("Company code", "Country", "Cost center"):
+        if col_ in active_scope:
+            vv = active_scope[col_].fillna("").astype(str)
+            miss = active_scope["Vendor status"].astype(str).str.startswith("Missing")
+            t_ = pd.DataFrame({"v": vv, "m": miss}).groupby("v").agg(Employees=("m", "size"), Missing=("m", "sum"))
+            _fv.append(t_.reset_index().rename(columns={"v": col_}).sort_values("Employees", ascending=False)
+                       .reset_index(drop=True))
+    if _fv:
+        _n = max(len(f_) for f_ in _fv)
+        fvs = pd.concat([f_.astype(object).reindex(range(_n)).fillna("") for f_ in _fv], axis=1)
+        fvs.to_excel(xw, sheet_name="Filter values", index=False)
     xw.sheets["live_pop"].sheet_state = "hidden"
     LP = "live_pop!"
 
@@ -998,7 +1024,7 @@ def write_dashboard(xw, active_scope):
     order = ["OK", "Missing – no employee vendor at all", "Multiple vendors in company code",
              "Vendor only in other company code(s)"]
     vc = active_scope["Vendor status"].astype(str).value_counts()
-    _sum = lambda crit: f'=SUMIFS({LP}$E:$E,{LP}$D:$D,"{crit}",{LP}$F:$F,1)'
+    _sum = lambda crit: f'=SUMIFS({LP}$H:$H,{LP}$D:$D,"{crit}",{LP}$I:$I,1)'
     status_rows = [(k, _sum(k)) for k in order] + [("Vendor exists but blocked / flagged for deletion",
                                                    _sum("Vendor exists but*"))]
     status_rows += [(k, _sum(k)) for k, n in vc.items() if k not in order and not k.startswith("Vendor exists but")]
@@ -1205,7 +1231,7 @@ def write_dashboard(xw, active_scope):
     # v28g: LIVE FILTERS panel (M:O) – pick Include / Exclude, every formula on the page follows
     from openpyxl.worksheet.datavalidation import DataValidation
     yellow = PatternFill("solid", fgColor="FFF2CC")
-    for col, w in (("M", 34), ("N", 10), ("O", 14)):
+    for col, w in (("M", 34), ("N", 14), ("O", 14)):
         ws.column_dimensions[col].width = w
     put("M9", "LIVE FILTERS", 12, True)
     put("M10", "Change the yellow cells (Include / Exclude) – the cards and sections B, 1-7 follow.", 8, color=MUTED)
@@ -1227,12 +1253,36 @@ def write_dashboard(xw, active_scope):
         c.fill = yellow
         c.border = Border(left=card_side, right=card_side, top=card_side, bottom=card_side)
         dv.add(f"O{rr}")
-    pe = P_E1 + 2
+    # v28h: company code / country / cost center – too many values for a row each, so a typed list
+    dv2 = DataValidation(type="list", formula1='"All,Only these,Exclude these"', allow_blank=False)
+    ws.add_data_validation(dv2)
+    put(f"M{P_E1 + 2}", "Filter", 9, True, MUTED)
+    put(f"N{P_E1 + 2}", "Mode", 9, True, MUTED)
+    put(f"O{P_E1 + 2}", "Values – comma-separated, e.g. US07, US16", 9, True, MUTED)
+    for c_ in ("M", "N", "O", "P", "Q", "R"):
+        ws[f"{c_}{P_E1 + 2}"].border = Border(bottom=rule)
+    for lab, rr in P_TXT:
+        put(f"M{rr}", lab, 10)
+        c = put(f"N{rr}", "All", 10, True, h="center")
+        c.fill = yellow
+        c.border = Border(left=card_side, right=card_side, top=card_side, bottom=card_side)
+        dv2.add(f"N{rr}")
+        c = put(f"O{rr}", None, 10)
+        merge(f"O{rr}:R{rr}")
+        c.fill = yellow
+        c.number_format = "@"
+        for c_ in ("O", "P", "Q", "R"):
+            ws[f"{c_}{rr}"].fill = yellow
+            ws[f"{c_}{rr}"].border = Border(top=card_side, bottom=card_side,
+                                            left=card_side if c_ == "O" else None, right=card_side if c_ == "R" else None)
+    pe = P_END + 2
     put(f"M{pe}", "Employees in this view", 9, color=MUTED)
     put(f"O{pe}", f"={G_ALL}", 10, True, fmt="#,##0", h="center")
     put(f"M{pe + 1}", f"Default: exclude IS PERNRs, controlling area {'/'.join(_kok_vals)} and EE groups "
                       f"{', '.join(sorted(set(KNOWN_PERSG) | EXCLUDE_PERSG))}.", 8, color=MUTED)
     put(f"M{pe + 2}", "Section A and the sheet 'Summary' stay fixed. Excluded / IS people have no cause analysed.",
+        8, color=MUTED)
+    put(f"M{pe + 3}", "Values to copy: sheet 'Filter values' (every company code, country and cost center with counts).",
         8, color=MUTED)
 
     # charts: data on hidden 'chart_data' (labels as text, counts linked to the Dashboard cells)
@@ -1240,7 +1290,7 @@ def write_dashboard(xw, active_scope):
         cp = CharacterProperties(sz=sz, b=bold, solidFill=color)
         return RichText(bodyPr=RichTextProperties(), p=[Paragraph(pPr=ParagraphProperties(defRPr=cp), endParaRPr=cp)])
 
-    chart_end = [P_E1 + 6]                                      # v28g: charts start below the Live filters
+    chart_end = [P_END + 7]                                      # v28g: charts start below the Live filters
 
     def bar_chart(title, rows, val_col, anchor, cd_row):
         row0 = max(int(anchor[1:]), chart_end[0] + 2)
