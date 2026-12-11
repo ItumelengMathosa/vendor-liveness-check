@@ -1229,6 +1229,28 @@ def write_dashboard(xw, active_scope):
 
 
 # ---------------------------------------------------------------- main logic
+
+def _region_facts(act6, e6):
+    """v28e: proof lines for region differences – is E1P empty, or a different value? (codes only)"""
+    rg = act6[act6["Result"].str.contains("Region", na=False)]
+    if not len(rg):
+        return []
+    sides = rg["Region H1P / E1P"].str.split(" / ", n=1, expand=True).reindex(columns=[0, 1]).fillna("")
+    h_, e_ = sides[0].str.strip(), sides[1].str.strip()
+    out = [("   region differs: H1P filled, E1P EMPTY", int(((h_ != "") & (e_ == "")).sum())),
+           ("   region differs: H1P EMPTY, E1P filled", int(((h_ == "") & (e_ != "")).sum())),
+           ("   region differs: both filled, different value", int(((h_ != "") & (e_ != "")).sum()))]
+    emp_e = rg[(h_ != "") & (e_ == "")]
+    if len(emp_e):
+        out.append(("   …E1P empty: H1P and E1P record have the SAME start date (record replicated, field empty)",
+                    int((emp_e["Start dates differ"] != "Yes").sum())))
+        out.append(("   …E1P empty: start dates differ (E1P holds another version of the record)",
+                    int((emp_e["Start dates differ"] == "Yes").sum())))
+    if "region" in e6:
+        s1 = e6[e6["SUBTY"] == "1"]["region"].astype(str).str.strip().replace("nan", "")
+        out.append(("   E1P PA0006 subtype 1 records valid today with a region filled", f"{int((s1 != '').sum())} of {len(s1)}"))
+    return out
+
 def run(folder: Path):
     PROG.step("Finding extract files, variants, T001")
     f_live = find_file(folder, "liveness", True)
@@ -1861,7 +1883,8 @@ def run(folder: Path):
                              *[(f"   region mismatch (country H1P/E1P · region H1P/E1P): {k}", int(v)) for k, v in
                                (act6.loc[act6["Result"].str.contains("Region", na=False), "Country H1P / E1P"] + " · "
                                 + act6.loc[act6["Result"].str.contains("Region", na=False), "Region H1P / E1P"])
-                               .value_counts().head(15).items()]]
+                               .value_counts().head(15).items()],
+                             *_region_facts(act6, e6)]
         print("Address H1P vs E1P: " + " | ".join(f"{k}: {v}" for k, v in addr_cmp_info))
     else:
         print("Address H1P vs E1P: skipped – needs both an H1P PA0006 file and an E1P PA0006 file (name with 'e1p')")

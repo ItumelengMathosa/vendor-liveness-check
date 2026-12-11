@@ -343,10 +343,45 @@ def main():
                           "(People Connect → H1P), not vendor issues."),
         ("Files used", ", ".join(p.name for p in (f_pc, f709, f1, f9, f9e) if p)),
     ], columns=["Item", "Value"])
+
+    # ---------------- v3 diagnostics: facts behind the two big results (codes / shapes only, no personal data)
+    diag = []
+    r3 = main_[main_["Result (first break)"].str.startswith("3 ")]
+    if len(r3):
+        ok_ids = set(out.loc[~out["Result (first break)"].str.match(r"^(1|1x|2|3) "), "PC Person Id"])
+        diag.append(("Result 3: rows whose person ALSO has a matching PC row (other company code = history / "
+                     "second employment in PC)", int(r3["PC Person Id"].isin(ok_ids).sum())))
+        diag.append(("Result 3: rows whose person has NO matching PC row", int((~r3["PC Person Id"].isin(ok_ids)).sum())))
+        hist = {}
+        for p_, c_ in zip(p1[c1p].map(V.norm_pernr), p1[c1b].astype(str).str.strip().str.upper()):
+            hist.setdefault(p_, set()).add(c_)
+        had = sum(1 for cc, pp in zip(r3["PC company code"], r3["H1P PERNR(s)"])
+                  if any(cc.upper() in hist.get(x.strip(), ()) for x in pp.split(",")))
+        diag.append(("Result 3: PC company code found in the person's H1P PA0001 history (any date in the file)", had))
+        for k, v in (r3["PC company code"] + " → " + r3["H1P company code"]).value_counts().head(15).items():
+            diag.append((f"   Result 3 pair (PC → H1P company code): {k}", int(v)))
+    r1 = main_[main_["Result (first break)"].str.startswith("1 ")]
+    if len(r1):
+        ids1 = set(r1["PC Person Id"])
+        w1 = pc.loc[pc["GIN"].isin(ids1) & (pc["W"] != ""), "W"]
+        gins = set(g["GIN"])
+        diag.append(("Result 1: worker IDs on these rows / of which an H1P GIN (PA0709) instead of a PERNR",
+                     f"{w1.nunique():,} / {len(set(w1) & gins):,}"))
+        shape = w1.drop_duplicates().map(lambda x: f"{len(x)} digits, starts {x[:1]}")
+        for k, v in shape.value_counts().head(8).items():
+            diag.append((f"   Result 1 worker ID shape: {k}", int(v)))
+        for k, v in r1["PC company code"].value_counts().head(10).items():
+            diag.append((f"   Result 1 PC company code: {k}", int(v)))
+    print("\nDiagnostics (MAIN group):")
+    for k, v in diag:
+        print(f"   {k:<105} {v}")
     outf = folder / f"PC_vs_H1P_{TODAY:%Y%m%d}.xlsx"
     with pd.ExcelWriter(outf, engine="openpyxl") as xw:
         pop.to_excel(xw, sheet_name="Summary", index=False)
         by.to_excel(xw, sheet_name="Summary", index=False, startrow=len(pop) + 3)
+        if diag:
+            pd.DataFrame(diag, columns=["Diagnostic (main group)", "Value"]).to_excel(
+                xw, sheet_name="Summary", index=False, startrow=len(pop) + len(by) + 7)
         out.to_excel(xw, sheet_name="PC vs H1P", index=False)
         legend = pd.DataFrame([
             ("0 Company code not in H1P", "The PC company code has no employees in H1P today – it is run in another "
